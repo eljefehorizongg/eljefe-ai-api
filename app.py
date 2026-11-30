@@ -16,6 +16,10 @@ stripe.api_key = os.getenv("STRIPE_SECRET_KEY")
 supabase: Client = create_client(os.getenv("SUPABASE_URL"), os.getenv("SUPABASE_SECRET_KEY"))
 
 
+@app.errorhandler(ValueError)
+def handle_auth_error(e):
+    return jsonify({"error": str(e)}), 401
+
 @app.before_request
 def refresh_supabase():
     global supabase
@@ -37,9 +41,16 @@ SUBSCRIPTION_PLANS = {
 
 
 def get_user(req) -> str:
-    token = req.headers.get("Authorization", "").replace("Bearer ", "")
-    user = supabase.auth.get_user(token)
-    return user.user.id
+    token = req.headers.get("Authorization", "").replace("Bearer ", "").strip()
+    if not token:
+        raise ValueError("Missing token")
+    try:
+        user = supabase.auth.get_user(token)
+        if not user or not user.user:
+            raise ValueError("Invalid token")
+        return user.user.id
+    except Exception as e:
+        raise ValueError(f"Auth failed: {e}")
 
 
 def deduct_credit(user_id: str, action: str = "screen") -> bool:
