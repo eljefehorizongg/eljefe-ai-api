@@ -1,0 +1,838 @@
+import os
+import stripe
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from flask import Flask, request, jsonify
+from flask_cors import CORS
+from dotenv import load_dotenv
+from supabase import create_client, Client
+from screening import screen_cv, generate_pitch, extract_text_from_file, extract_contacts_and_strip_pii
+
+load_dotenv()
+
+app = Flask(__name__)
+CORS(app, resources={r"/api/*": {"origins": "*"}})
+
+stripe.api_key = os.getenv("STRIPE_SECRET_KEY")
+supabase: Client = create_client(os.getenv("SUPABASE_URL"), os.getenv("SUPABASE_SECRET_KEY"))
+
+
+@app.before_request
+def refresh_supabase():
+    global supabase
+    supabase = create_client(os.getenv("SUPABASE_URL"), os.getenv("SUPABASE_SECRET_KEY"))
+
+CREDIT_COSTS = {"screen": 1, "screen_page": 5, "market_map": 2, "hiring_manager": 1}
+
+CREDIT_PACKS = {
+    "starter": {"credits": 100, "price_cents": 2900,  "price_id": "price_1UfIFLH97w3XO1gYcCfVwpAX"},
+    "pro":     {"credits": 300, "price_cents": 6900,  "price_id": "price_1UfIFpH97w3XO1gYBMSOetaf"},
+    "power":   {"credits": 600, "price_cents": 11900, "price_id": "price_1UfIGAH97w3XO1gYgAQVF7ff"},
+}
+
+SUBSCRIPTION_PLANS = {
+    "solo":   {"credits": 500,  "price_cents": 4900,  "price_id": "price_1UfIJgH97w3XO1gYpOgRVWHk"},
+    "team":   {"credits": 1500, "price_cents": 9900,  "price_id": "price_1UfIKCH97w3XO1gYGmQIvavz"},
+    "agency": {"credits": 5000, "price_cents": 24900, "price_id": "price_1UfIKYH97w3XO1gYqotYk5lM"},
+}
+
+
+def get_user(req) -> str:
+    token = req.headers.get("Authorization", "").replace("Bearer ", "")
+    user = supabase.auth.get_user(token)
+    return user.user.id
+
+
+def deduct_credit(user_id: str, action: str = "screen") -> bool:
+    cost = CREDIT_COSTS.get(action, 1)
+    profile = supabase.table("profiles").select("credits").eq("id", user_id).single().execute()
+    current = profile.data["credits"]
+    if current < cost:
+        return False
+    supabase.table("profiles").update({"credits": current - cost}).eq("id", user_id).execute()
+    supabase.table("credit_transactions").insert({
+        "user_id": user_id, "amount": -cost,
+        "type": "usage", "description": f"{action} credit deducted"
+    }).execute()
+    return True
+
+
+# --- Projects ---
+
+@app.route("/api/projects", methods=["GET"])
+def list_projects():
+    user_id = get_user(request)
+    res = supabase.table("projects").select("*").eq("user_id", user_id).order("created_at", desc=True).execute()
+    projects = res.data
+
+    if projects:
+        try:
+            project_ids = [p["id"] for p in projects]
+            grade_rows = supabase.table("candidates").select("project_id, grade") \
+                .in_("project_id", project_ids).execute()
+            grade_map: dict = {}
+            for row in grade_rows.data or []:
+                pid = row.get("project_id")
+                g = (row.get("grade") or "C").upper()
+                if pid not in grade_map:
+                    grade_map[pid] = {"A": 0, "B": 0, "C": 0}
+                if g in grade_map[pid]:
+                    grade_map[pid][g] += 1
+            for p in projects:
+                p["grade_counts"] = grade_map.get(p["id"], {"A": 0, "B": 0, "C": 0})
+        except Exception as e:
+            app.logger.error(f"grade_counts aggregation failed: {e}")
+            for p in projects:
+                p.setdefault("grade_counts", {"A": 0, "B": 0, "C": 0})
+
+    return jsonify(projects)
+
+
+@app.route("/api/projects/<project_id>/suggestions", methods=["GET"])
+def get_project_suggestions(project_id):
+    user_id = get_user(request)
+    current = supabase.table("projects").select("jd_text")\
+        .eq("id", project_id).eq("user_id", user_id).single().execute()
+    if not current.data or not current.data.get("jd_text"):
+        return jsonify([])
+    current_jd = current.data["jd_text"][:600]
+
+    others = supabase.table("projects").select("id, title, jd_text")\
+        .eq("user_id", user_id).neq("id", project_id).execute()
+    other_projects = [p for p in (others.data or []) if p.get("jd_text")]
+    if not other_projects:
+        return jsonify([])
+
+    from screening import client as ai_client, MODEL
+    import json as _json
+
+    project_lines = "\n".join(
+        f'{p["id"]}|{p["title"]}|{p["jd_text"][:200]}' for p in other_projects
+    )
+    try:
+        resp = ai_client.messages.create(
+            model=MODEL, max_tokens=200,
+            system="Return ONLY a JSON array of project IDs (strings) for roles similar to the target — same function and seniority. Return [] if none match.",
+            messages=[{"role": "user", "content": f"TARGET:\n{current_jd}\n\nOTHERS (id|title|jd_snippet):\n{project_lines}"}]
+        )
+        text = resp.content[0].text
+        similar_ids = _json.loads(text[text.find("["):text.rfind("]") + 1])
+    except Exception:
+        return jsonify([])
+
+    if not similar_ids:
+        return jsonify([])
+
+    existing = supabase.table("candidates").select("name").eq("project_id", project_id).execute()
+    existing_names = {c["name"].lower() for c in (existing.data or [])}
+
+    sug = supabase.table("candidates")\
+        .select("id, name, score, grade, assessment, project_id, projects(title)")\
+        .in_("project_id", similar_ids)\
+        .in_("grade", ["A", "B"])\
+        .eq("user_id", user_id)\
+        .order("score", desc=True)\
+        .limit(8).execute()
+
+    result = []
+    for c in sug.data or []:
+        if c["name"].lower() not in existing_names:
+            result.append({
+                "id": c["id"], "name": c["name"], "score": c["score"],
+                "grade": c["grade"], "assessment": c["assessment"],
+                "from_project": (c.get("projects") or {}).get("title", ""),
+            })
+    return jsonify(result[:5])
+
+
+@app.route("/api/projects/<project_id>/rescreen/<candidate_id>", methods=["POST"])
+def rescreen_suggestion(project_id, candidate_id):
+    user_id = get_user(request)
+    src = supabase.table("candidates").select("name, assessment, gap_note, skills")\
+        .eq("id", candidate_id).eq("user_id", user_id).single().execute()
+    if not src.data:
+        return jsonify({"error": "Not found"}), 404
+
+    if not deduct_credit(user_id, "screen"):
+        return jsonify({"error": "Insufficient credits"}), 402
+
+    project = supabase.table("projects").select("jd_text")\
+        .eq("id", project_id).eq("user_id", user_id).single().execute()
+
+    c = src.data
+    mini_cv = f"Name: {c['name']}\n"
+    if c.get("assessment"): mini_cv += f"Profile: {c['assessment']}\n"
+    if c.get("skills"):     mini_cv += f"Skills: {', '.join(c['skills'])}\n"
+    if c.get("gap_note"):   mini_cv += f"Note: {c['gap_note']}\n"
+
+    from screening import screen_cv
+    result = screen_cv(project.data["jd_text"], mini_cv)
+
+    row = {
+        "project_id": project_id, "user_id": user_id,
+        "name": result.get("name", c["name"]), "source": "re-screened",
+        "score": result.get("score"), "grade": result.get("grade"),
+        "assessment": result.get("assessment"), "gap_note": result.get("gap_note"),
+        "skills": result.get("skills", []),
+    }
+    candidate = supabase.table("candidates").insert(row).execute()
+    proj = supabase.table("projects").select("candidate_count").eq("id", project_id).single().execute()
+    supabase.table("projects").update({"candidate_count": (proj.data.get("candidate_count") or 0) + 1}).eq("id", project_id).execute()
+    return jsonify(candidate.data[0]), 201
+
+
+@app.route("/api/stats", methods=["GET"])
+def get_stats():
+    user_id = get_user(request)
+    from datetime import datetime, timedelta, timezone
+    week_ago = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    top = supabase.table("candidates")\
+        .select("name, score, projects(title)")\
+        .eq("user_id", user_id)\
+        .gte("created_at", week_ago)\
+        .order("score", desc=True)\
+        .limit(1)\
+        .execute()
+    if top.data:
+        c = top.data[0]
+        return jsonify({
+            "top_candidate": {
+                "name": c["name"],
+                "score": c["score"],
+                "project": (c.get("projects") or {}).get("title", ""),
+            }
+        })
+    return jsonify({"top_candidate": None})
+
+
+@app.route("/api/candidates/<candidate_id>/inmail", methods=["POST"])
+def draft_inmail(candidate_id):
+    user_id = get_user(request)
+    candidate = supabase.table("candidates").select("*, projects(title, jd_text)")\
+        .eq("id", candidate_id).eq("user_id", user_id).single().execute()
+    if not candidate.data:
+        return jsonify({"error": "Not found"}), 404
+
+    signoff = os.environ.get("CONSULTANT_NAME", "Jeffrey")
+    c       = candidate.data
+    project = c.get("projects") or {}
+    role_title = project.get("title", "")
+    jd         = (project.get("jd_text") or "")[:2500]
+
+    name  = c.get("name", "there")
+    first = name.split()[0] if name else "there"
+
+    candidate_ctx  = f"Name: {name}\n"
+    if c.get("assessment"): candidate_ctx += f"Profile: {c['assessment']}\n"
+    if c.get("skills"):     candidate_ctx += f"Skills: {', '.join(c['skills'])}\n"
+    if c.get("gap_note"):   candidate_ctx += f"Note: {c['gap_note']}\n"
+
+    from screening import client as ai_client
+    resp = ai_client.messages.create(
+        model="claude-haiku-4-5",
+        max_tokens=550,
+        system=(
+            f"You are {signoff}, a specialist recruiter. "
+            "You write warm, professional LinkedIn InMails in a fixed house style. "
+            "Never invent specific facts (companies, titles) you were not given — if a "
+            "detail is unknown, refer to the candidate's background more generally."
+        ),
+        messages=[{"role": "user", "content": (
+            "Write a LinkedIn InMail to this candidate, following THIS TEMPLATE structure "
+            "exactly (keep the paragraph breaks and the fixed phrases):\n\n"
+            f"Hi {first},\n\n"
+            "Hope you are well!\n\n"
+            "I am currently working with a {anonymised client descriptor e.g. 'Leading "
+            "Technology Company in Singapore'}, who is {one-line situation drawn from the JD}.\n\n"
+            f"We're looking for a {role_title}, someone with {{two or three clauses describing "
+            "the ideal capabilities, drawn from the job description}}.\n\n"
+            "Your experience as {their background, drawn from the profile below} is a strong fit for what we need.\n\n"
+            "Could this be interesting for you?\n\n"
+            "If you'd like more information, please let me know a good time to connect for a short call.\n\n"
+            "Looking forward to hearing from you!\n\n"
+            "Best,\n"
+            f"{signoff}\n\n"
+            "RULES:\n"
+            "- Keep the exact structure and the fixed phrases.\n"
+            "- DO NOT name the actual hiring client — describe it generically from the JD.\n"
+            "- British English, no emojis, no subject line. Output only the message.\n\n"
+            f"=== CANDIDATE ===\n{candidate_ctx}\n"
+            f"=== ROLE ===\nTitle: {role_title}\nJob description:\n{jd}"
+        )}],
+    )
+    return jsonify({"message": resp.content[0].text.strip()})
+
+
+@app.route("/api/candidates/<candidate_id>/mark-sent", methods=["POST"])
+def mark_candidate_sent(candidate_id):
+    user_id = get_user(request)
+    contact_type = (request.json or {}).get("type", "inmail")
+    from datetime import datetime, timezone
+    supabase.table("candidates").update({
+        "contacted_at":   datetime.now(timezone.utc).isoformat(),
+        "contacted_type": contact_type,
+    }).eq("id", candidate_id).eq("user_id", user_id).execute()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/candidates/<candidate_id>/feedback", methods=["PATCH"])
+def update_candidate_feedback(candidate_id):
+    user_id = get_user(request)
+    data = request.json or {}
+    from datetime import datetime, timezone
+    supabase.table("candidates").update({
+        "interview_feedback": data.get("feedback"),
+        "last_activity_at": datetime.now(timezone.utc).isoformat(),
+    }).eq("id", candidate_id).eq("user_id", user_id).execute()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/candidates/<candidate_id>/notes", methods=["PATCH"])
+def update_candidate_notes(candidate_id):
+    user_id = get_user(request)
+    data = request.json or {}
+    from datetime import datetime, timezone
+    supabase.table("candidates").update({
+        "candidate_notes": data.get("notes"),
+        "last_activity_at": datetime.now(timezone.utc).isoformat(),
+    }).eq("id", candidate_id).eq("user_id", user_id).execute()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/candidates/<candidate_id>/stage", methods=["PATCH"])
+def move_candidate_stage(candidate_id):
+    user_id = get_user(request)
+    stage = (request.json or {}).get("stage")
+    valid = ("screening", "contacted", "interview", "offer", "placed")
+    if stage not in valid:
+        return jsonify({"error": "Invalid stage"}), 400
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).isoformat()
+    updates: dict = {"pipeline_stage": stage, "last_activity_at": now}
+    if stage == "contacted":
+        updates["contacted_at"] = now
+        updates["contacted_type"] = "inmail"
+    elif stage == "placed":
+        updates["contacted_at"] = now
+        updates["contacted_type"] = "placed"
+    supabase.table("candidates").update(updates).eq("id", candidate_id).eq("user_id", user_id).execute()
+    return jsonify({"ok": True, "stage": stage})
+
+
+@app.route("/api/projects/suggest-meta", methods=["POST"])
+def suggest_project_meta():
+    get_user(request)  # auth check
+    jd_text = (request.json or {}).get("jd_text", "").strip()
+    if len(jd_text) < 100:
+        return jsonify({"role_category": None, "location": None, "industry": None})
+
+    from screening import client as ai_client
+    import json as _json
+
+    CATEGORIES = ["Product", "Engineering", "Sales", "Marketing", "Finance",
+                  "Operations", "HR", "Legal", "Executive", "Other"]
+
+    SALARY_BANDS = ["Under $80k", "$80k–$120k", "$120k–$160k", "$160k–$200k", "$200k+", "Executive / negotiable"]
+
+    resp = ai_client.messages.create(
+        model="claude-haiku-4-5",
+        max_tokens=150,
+        messages=[{"role": "user", "content": (
+            f"Extract from this job description:\n"
+            f"- role_category: one of {CATEGORIES}\n"
+            f"- location: city or 'Remote' or 'Hybrid' (blank if not mentioned)\n"
+            f"- industry: company industry (e.g. Fintech, SaaS, Healthcare, Banking, E-commerce, Consulting, Tech, Media, Other)\n"
+            f"- salary_band: one of {SALARY_BANDS} — infer from any salary/comp info in the JD; leave blank if not mentioned\n\n"
+            f"Return JSON only, e.g. {{\"role_category\":\"Product\",\"location\":\"Sydney\",\"industry\":\"Fintech\",\"salary_band\":\"$120k–$160k\"}}\n\n"
+            f"JD:\n{jd_text[:2000]}"
+        )}]
+    )
+    text = resp.content[0].text.strip()
+    if "```" in text:
+        text = text.split("```")[1]
+        if text.startswith("json"):
+            text = text[4:]
+    result = _json.loads(text)
+    return jsonify(result)
+
+
+@app.route("/api/projects", methods=["POST"])
+def create_project():
+    user_id = get_user(request)
+    data = request.json
+    row = {
+        "user_id": user_id,
+        "title": data["title"],
+        "jd_text": data.get("jd_text", ""),
+        "hiring_manager_notes": data.get("hiring_manager_notes", ""),
+    }
+    for field in ("role_category", "location", "industry", "salary_band"):
+        if data.get(field):
+            row[field] = data[field]
+    res = supabase.table("projects").insert(row).execute()
+    return jsonify(res.data[0]), 201
+
+
+@app.route("/api/projects/<project_id>", methods=["GET"])
+def get_project(project_id):
+    user_id = get_user(request)
+    project = supabase.table("projects").select("*").eq("id", project_id).eq("user_id", user_id).single().execute()
+    candidates = supabase.table("candidates").select("*").eq("project_id", project_id).order("score", desc=True).execute()
+    return jsonify({"project": project.data, "candidates": candidates.data})
+
+
+@app.route("/api/projects/<project_id>", methods=["PATCH"])
+def update_project(project_id):
+    user_id = get_user(request)
+    data = request.json
+    allowed = {k: data[k] for k in ("title", "jd_text", "hiring_manager_notes", "role_category", "location", "industry", "salary_band") if k in data}
+    res = supabase.table("projects").update(allowed).eq("id", project_id).eq("user_id", user_id).execute()
+    return jsonify(res.data[0])
+
+
+# --- Screening ---
+
+@app.route("/api/screen", methods=["POST"])
+def screen_candidate():
+    user_id = get_user(request)
+    project_id = request.form.get("project_id")
+    linkedin_url = request.form.get("linkedin_url", "").strip() or None
+
+    # Dedup by LinkedIn URL before charging a credit
+    if linkedin_url:
+        existing = supabase.table("candidates").select("*").eq("project_id", project_id).eq("user_id", user_id).eq("linkedin_url", linkedin_url).execute()
+        if existing.data:
+            return jsonify(existing.data[0]), 200
+
+    if not deduct_credit(user_id, "screen"):
+        return jsonify({"error": "Insufficient credits"}), 402
+
+    project = supabase.table("projects").select("jd_text").eq("id", project_id).eq("user_id", user_id).single().execute()
+    jd_text = project.data["jd_text"]
+
+    file = request.files.get("cv_file")
+    if file:
+        raw_text = extract_text_from_file(file.read(), file.filename)
+        source = file.filename
+    else:
+        raw_text = request.form.get("cv_text", "")
+        source = "paste"
+
+    # Strip PII and extract contacts before screening or storing
+    pii_result = extract_contacts_and_strip_pii(raw_text)
+    cv_text = pii_result["cv_text"]
+
+    result = screen_cv(jd_text, cv_text)
+
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).isoformat()
+    row = {
+        "project_id": project_id,
+        "user_id": user_id,
+        "name": result.get("name", "Unknown"),
+        "source": source,
+        "score": result.get("score"),
+        "grade": result.get("grade"),
+        "assessment": result.get("assessment"),
+        "gap_note": result.get("gap_note"),
+        "skills": result.get("skills", []),
+        "cv_text": cv_text,
+        "email": pii_result.get("email"),
+        "phone": pii_result.get("phone"),
+        "last_activity_at": now,
+    }
+    if linkedin_url:
+        row["linkedin_url"] = linkedin_url
+    candidate = supabase.table("candidates").insert(row).execute()
+
+    proj = supabase.table("projects").select("candidate_count").eq("id", project_id).single().execute()
+    supabase.table("projects").update({"candidate_count": (proj.data.get("candidate_count") or 0) + 1}).eq("id", project_id).execute()
+
+    return jsonify(candidate.data[0]), 201
+
+
+@app.route("/api/screen-page", methods=["POST"])
+def screen_page():
+    try:
+        user_id = get_user(request)
+    except Exception as e:
+        app.logger.error(f"screen-page auth error: {e}")
+        return jsonify({"error": "Unauthorized"}), 401
+
+    try:
+        data = request.json or {}
+        project_id = data.get("project_id")
+        candidates = data.get("candidates", [])
+        app.logger.info(f"screen-page: project={project_id} candidates={len(candidates)}")
+
+        if not candidates:
+            return jsonify({"error": "No candidates provided"}), 400
+
+        if not deduct_credit(user_id, "screen_page"):
+            return jsonify({"error": "Insufficient credits"}), 402
+
+        project = supabase.table("projects").select("jd_text").eq("id", project_id).eq("user_id", user_id).single().execute()
+        if not project.data:
+            return jsonify({"error": "Project not found"}), 404
+        jd_text = project.data.get("jd_text", "")
+
+        # Screen all candidates in parallel (I/O-bound Claude API calls)
+        screened = []
+        def _screen_one(cand):
+            return cand, screen_cv(jd_text, cand.get("text", ""))
+
+        with ThreadPoolExecutor(max_workers=min(len(candidates), 8)) as pool:
+            futures = {pool.submit(_screen_one, c): c for c in candidates}
+            for future in as_completed(futures):
+                try:
+                    screened.append(future.result())
+                except Exception as e:
+                    app.logger.error(f"screen-page screening error ({futures[future].get('name')}): {e}")
+
+        # Insert results serially to avoid concurrent Supabase connection issues
+        results = []
+        new_count = 0
+        for cand, result in screened:
+            try:
+                cand_url = (cand.get("url") or "").strip() or None
+                # Dedup by LinkedIn URL — return existing record without re-inserting
+                if cand_url:
+                    existing = supabase.table("candidates").select("*").eq("project_id", project_id).eq("user_id", user_id).eq("linkedin_url", cand_url).execute()
+                    if existing.data:
+                        results.append(existing.data[0])
+                        continue
+                row = {
+                    "project_id": project_id,
+                    "user_id": user_id,
+                    "name": result.get("name", cand.get("name", "Unknown")),
+                    "source": "linkedin_search",
+                    "score": result.get("score"),
+                    "grade": result.get("grade"),
+                    "assessment": result.get("assessment"),
+                    "gap_note": result.get("gap_note"),
+                    "skills": result.get("skills", []),
+                }
+                if cand_url:
+                    row["linkedin_url"] = cand_url
+                saved = supabase.table("candidates").insert(row).execute()
+                results.append(saved.data[0])
+                new_count += 1
+            except Exception as e:
+                app.logger.error(f"screen-page insert error ({cand.get('name')}): {e}")
+
+        if new_count:
+            proj = supabase.table("projects").select("candidate_count").eq("id", project_id).single().execute()
+            supabase.table("projects").update({"candidate_count": (proj.data.get("candidate_count") or 0) + new_count}).eq("id", project_id).execute()
+
+        return jsonify({"results": results})
+    except Exception as e:
+        app.logger.error(f"screen-page unhandled error: {e}", exc_info=True)
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/candidates/<candidate_id>/pitch", methods=["POST"])
+def pitch_candidate(candidate_id):
+    user_id = get_user(request)
+    candidate = supabase.table("candidates").select("*, projects(jd_text)").eq("id", candidate_id).eq("user_id", user_id).single().execute()
+    c = candidate.data
+    cv_text = request.json.get("cv_text", "")
+    result = generate_pitch(c["projects"]["jd_text"], cv_text, c["name"])
+    supabase.table("candidates").update({"pitch_bullets": result["bullets"]}).eq("id", candidate_id).execute()
+    return jsonify(result)
+
+
+# --- Credits & Subscriptions ---
+
+@app.route("/api/credits", methods=["GET"])
+def get_credits():
+    user_id = get_user(request)
+    profile = supabase.table("profiles").select(
+        "credits, referral_code, subscription_plan, subscription_status"
+    ).eq("id", user_id).single().execute()
+    return jsonify(profile.data)
+
+
+@app.route("/api/subscription", methods=["GET"])
+def get_subscription():
+    user_id = get_user(request)
+    profile = supabase.table("profiles").select(
+        "subscription_plan, subscription_status, subscription_id"
+    ).eq("id", user_id).single().execute()
+    return jsonify(profile.data)
+
+
+@app.route("/api/subscriptions/checkout", methods=["POST"])
+def create_subscription_checkout():
+    user_id = get_user(request)
+    plan_id = request.json.get("plan")
+    plan = SUBSCRIPTION_PLANS.get(plan_id)
+    if not plan:
+        return jsonify({"error": "Invalid plan"}), 400
+
+    session = stripe.checkout.Session.create(
+        payment_method_types=["card"],
+        line_items=[{"price": plan["price_id"], "quantity": 1}],
+        mode="subscription",
+        client_reference_id=user_id,
+        success_url=f"{os.getenv('FRONTEND_URL')}/dashboard?subscribed=true",
+        cancel_url=f"{os.getenv('FRONTEND_URL')}/dashboard",
+        metadata={"user_id": user_id, "plan": plan_id},
+        subscription_data={
+            "metadata": {"user_id": user_id, "plan": plan_id, "credits": str(plan["credits"])}
+        },
+    )
+    return jsonify({"url": session.url})
+
+
+@app.route("/api/credits/checkout", methods=["POST"])
+def create_checkout():
+    user_id = get_user(request)
+    pack_id = request.json.get("pack")
+    custom_credits = request.json.get("custom_credits")
+
+    if custom_credits is not None:
+        try:
+            custom_credits = int(custom_credits)
+        except (ValueError, TypeError):
+            return jsonify({"error": "Invalid custom amount"}), 400
+        if custom_credits < 30:
+            return jsonify({"error": "Minimum 30 credits"}), 400
+        price_cents = custom_credits * 30  # 30¢ per credit
+        name = f"El Jefe AI — {custom_credits} Credits"
+        meta_pack = "custom"
+        credits_to_grant = custom_credits
+    else:
+        pack = CREDIT_PACKS.get(pack_id)
+        if not pack:
+            return jsonify({"error": "Invalid pack"}), 400
+        price_cents = pack["price_cents"]
+        name = f"El Jefe AI — {pack_id.title()} Pack ({pack['credits']} credits)"
+        meta_pack = pack_id
+        credits_to_grant = pack["credits"]
+
+    session = stripe.checkout.Session.create(
+        payment_method_types=["card"],
+        line_items=[{
+            "price_data": {
+                "currency": "usd",
+                "product_data": {"name": name},
+                "unit_amount": price_cents,
+            },
+            "quantity": 1,
+        }],
+        mode="payment",
+        success_url=f"{os.getenv('FRONTEND_URL')}/dashboard?credits=added",
+        cancel_url=f"{os.getenv('FRONTEND_URL')}/dashboard",
+        metadata={"user_id": user_id, "pack": meta_pack, "credits": credits_to_grant},
+    )
+    return jsonify({"url": session.url})
+
+
+@app.route("/api/webhooks/stripe", methods=["POST"])
+def stripe_webhook():
+    payload = request.data
+    sig = request.headers.get("Stripe-Signature")
+    try:
+        event = stripe.Webhook.construct_event(payload, sig, os.getenv("STRIPE_WEBHOOK_SECRET"))
+    except Exception:
+        return jsonify({"error": "Invalid signature"}), 400
+
+    obj = event["data"]["object"]
+
+    if event["type"] == "checkout.session.completed":
+        mode = obj.get("mode")
+        meta = obj.get("metadata", {})
+        user_id = meta.get("user_id") or obj.get("client_reference_id")
+        if not user_id:
+            return jsonify({"ok": True})
+
+        if mode == "payment":
+            # One-time credit pack purchase
+            credits = int(meta.get("credits", 0))
+            profile = supabase.table("profiles").select("credits").eq("id", user_id).single().execute()
+            new_total = profile.data["credits"] + credits
+            supabase.table("profiles").update({"credits": new_total}).eq("id", user_id).execute()
+            supabase.table("credit_transactions").insert({
+                "user_id": user_id, "amount": credits,
+                "type": "purchase", "description": f"{meta.get('pack')} pack — {credits} credits",
+                "stripe_payment_intent": obj.get("payment_intent"),
+            }).execute()
+
+        elif mode == "subscription":
+            # Store customer + subscription IDs; credits granted on invoice.paid
+            customer_id = obj.get("customer")
+            subscription_id = obj.get("subscription")
+            plan_id = meta.get("plan")
+            supabase.table("profiles").update({
+                "stripe_customer_id": customer_id,
+                "subscription_id": subscription_id,
+                "subscription_plan": plan_id,
+                "subscription_status": "active",
+            }).eq("id", user_id).execute()
+
+    elif event["type"] == "invoice.paid":
+        # Grant monthly credits on every billing cycle
+        sub_id = obj.get("subscription")
+        if not sub_id:
+            return jsonify({"ok": True})
+        profile = supabase.table("profiles").select(
+            "id, credits, subscription_plan"
+        ).eq("subscription_id", sub_id).maybe_single().execute()
+        if not profile.data:
+            return jsonify({"ok": True})
+        user_id = profile.data["id"]
+        plan_id = profile.data.get("subscription_plan")
+        plan = SUBSCRIPTION_PLANS.get(plan_id)
+        if plan:
+            monthly_credits = plan["credits"]
+            new_total = profile.data["credits"] + monthly_credits
+            supabase.table("profiles").update({"credits": new_total}).eq("id", user_id).execute()
+            supabase.table("credit_transactions").insert({
+                "user_id": user_id, "amount": monthly_credits,
+                "type": "subscription", "description": f"{plan_id} plan — monthly {monthly_credits} credits",
+            }).execute()
+
+    elif event["type"] == "customer.subscription.updated":
+        sub_id = obj.get("id")
+        status = obj.get("status")
+        supabase.table("profiles").update({"subscription_status": status}).eq("subscription_id", sub_id).execute()
+
+    elif event["type"] == "customer.subscription.deleted":
+        sub_id = obj.get("id")
+        supabase.table("profiles").update({
+            "subscription_status": "canceled",
+            "subscription_plan": None,
+            "subscription_id": None,
+        }).eq("subscription_id", sub_id).execute()
+
+    return jsonify({"ok": True})
+
+
+@app.route("/api/preferences", methods=["GET"])
+def get_preferences():
+    user_id = get_user(request)
+    res = supabase.table("profiles").select("language, currency").eq("id", user_id).single().execute()
+    return jsonify(res.data or {})
+
+
+@app.route("/api/preferences", methods=["PATCH"])
+def save_preferences():
+    user_id = get_user(request)
+    data = request.json or {}
+    allowed = {k: data[k] for k in ("language", "currency") if k in data}
+    supabase.table("profiles").update(allowed).eq("id", user_id).execute()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/templates", methods=["GET"])
+def get_templates():
+    user_id = get_user(request)
+    res = supabase.table("user_templates").select("template_type, content").eq("user_id", user_id).execute()
+    return jsonify({row["template_type"]: row["content"] for row in (res.data or [])})
+
+
+@app.route("/api/templates", methods=["POST"])
+def save_template():
+    user_id = get_user(request)
+    body = request.json or {}
+    template_type = body.get("template_type", "").strip()
+    content = body.get("content", "")
+    if not template_type:
+        return jsonify({"error": "template_type required"}), 400
+    supabase.table("user_templates").upsert({
+        "user_id": user_id,
+        "template_type": template_type,
+        "content": content,
+        "updated_at": "now()",
+    }, on_conflict="user_id,template_type").execute()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/templates/upload", methods=["POST"])
+def upload_cv_template():
+    import io
+    user_id = get_user(request)
+    template_type = request.form.get("template_type", "").strip()
+    if template_type not in ("formatted_cv", "sellin_cv"):
+        return jsonify({"error": "Invalid template type"}), 400
+    file = request.files.get("file")
+    if not file:
+        return jsonify({"error": "No file provided"}), 400
+
+    filename = (file.filename or "").lower()
+    raw = file.read()
+
+    if filename.endswith(".pdf"):
+        import pdfplumber
+        with pdfplumber.open(io.BytesIO(raw)) as pdf:
+            content = "\n".join(page.extract_text() or "" for page in pdf.pages)
+    elif filename.endswith(".docx"):
+        from docx import Document
+        doc = Document(io.BytesIO(raw))
+        content = "\n".join(para.text for para in doc.paragraphs)
+    else:
+        return jsonify({"error": "Only .docx and .pdf files are supported"}), 400
+
+    content = content.strip()
+    for t_type, t_content in [
+        (template_type, content),
+        (f"{template_type}_filename", file.filename or ""),
+        (f"{template_type}_chars", str(len(content))),
+    ]:
+        supabase.table("user_templates").upsert({
+            "user_id": user_id,
+            "template_type": t_type,
+            "content": t_content,
+            "updated_at": "now()",
+        }, on_conflict="user_id,template_type").execute()
+
+    return jsonify({"ok": True, "chars": len(content)})
+
+
+@app.route("/api/chat", methods=["POST"])
+def chat():
+    user_id = get_user(request)
+    question = (request.json or {}).get("message", "").strip()
+    if not question:
+        return jsonify({"error": "No message"}), 400
+
+    # Load all candidates across all projects for this user
+    rows = supabase.table("candidates") \
+        .select("name, score, grade, assessment, gap_note, skills, projects(title)") \
+        .eq("user_id", user_id) \
+        .order("score", desc=True) \
+        .execute()
+
+    if not rows.data:
+        return jsonify({"answer": "You haven't screened any candidates yet. Upload CVs to a project to get started."})
+
+    lines = []
+    for c in rows.data:
+        proj = (c.get("projects") or {}).get("title", "Unknown")
+        skills = ", ".join(c.get("skills") or [])
+        lines.append(
+            f"- {c['name']} | Grade: {c.get('grade','?')} | Score: {c.get('score','?')}/100 "
+            f"| Project: {proj} | {c.get('assessment','')} | Skills: {skills}"
+            + (f" | Gap: {c['gap_note']}" if c.get("gap_note") else "")
+        )
+
+    from screening import client as ai_client, MODEL
+    resp = ai_client.messages.create(
+        model=MODEL,
+        max_tokens=600,
+        system=[{
+            "type": "text",
+            "text": (
+                "You are El Jefe AI, a sharp recruiter assistant. "
+                "Answer the recruiter's question using their candidate database below. "
+                "Be specific — name real candidates, scores, grades. Keep it concise (3-6 sentences or a short list).\n\n"
+                f"CANDIDATE DATABASE ({len(rows.data)} candidates screened):\n" + "\n".join(lines)
+            ),
+            "cache_control": {"type": "ephemeral"},
+        }],
+        messages=[{"role": "user", "content": question}],
+    )
+    return jsonify({"answer": resp.content[0].text, "count": len(rows.data)})
+
+
+if __name__ == "__main__":
+    app.run(debug=True, port=8000)
