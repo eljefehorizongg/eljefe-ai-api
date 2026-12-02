@@ -273,6 +273,49 @@ def draft_inmail(candidate_id):
     return jsonify({"message": resp.content[0].text.strip()})
 
 
+@app.route("/api/candidates/<candidate_id>/whatsapp", methods=["POST"])
+def draft_whatsapp(candidate_id):
+    user_id = get_user(request)
+    candidate = supabase.table("candidates").select("*, projects(title, jd_text)")\
+        .eq("id", candidate_id).eq("user_id", user_id).single().execute()
+    if not candidate.data:
+        return jsonify({"error": "Not found"}), 404
+
+    signoff = os.environ.get("CONSULTANT_NAME", "Jeffrey")
+    c       = candidate.data
+    project = c.get("projects") or {}
+    role_title = project.get("title", "")
+    jd         = (project.get("jd_text") or "")[:1500]
+
+    name  = c.get("name", "there")
+    first = name.split()[0] if name else "there"
+
+    candidate_ctx  = f"Name: {name}\n"
+    if c.get("assessment"): candidate_ctx += f"Profile: {c['assessment']}\n"
+    if c.get("skills"):     candidate_ctx += f"Skills: {', '.join(c['skills'])}\n"
+
+    from screening import client as ai_client
+    resp = ai_client.messages.create(
+        model="claude-haiku-4-5",
+        max_tokens=250,
+        system=(
+            f"You are {signoff}, a specialist recruiter. "
+            "You write short, warm WhatsApp messages to candidates — casual and conversational, "
+            "not formal. 3-4 lines maximum. No emojis unless it feels very natural. "
+            "Never invent specific facts you were not given."
+        ),
+        messages=[{"role": "user", "content": (
+            f"Write a WhatsApp message to {first} about a {role_title} role.\n\n"
+            "Keep it to 3-4 short lines: greet them by first name, mention you came across their "
+            "background and thought of them for a role, name the role type, ask if they're open to a "
+            "quick chat. Casual tone, British English, no subject line, no sign-off needed.\n\n"
+            f"=== CANDIDATE ===\n{candidate_ctx}\n"
+            f"=== ROLE ===\nTitle: {role_title}\nJob description:\n{jd}"
+        )}],
+    )
+    return jsonify({"message": resp.content[0].text.strip()})
+
+
 @app.route("/api/candidates/<candidate_id>/mark-sent", methods=["POST"])
 def mark_candidate_sent(candidate_id):
     user_id = get_user(request)
