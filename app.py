@@ -362,6 +362,19 @@ def update_candidate_notes(candidate_id):
     return jsonify({"ok": True})
 
 
+@app.route("/api/candidates/<candidate_id>/contact-info", methods=["PATCH"])
+def update_candidate_contact_info(candidate_id):
+    user_id = get_user(request)
+    data = request.json or {}
+    from datetime import datetime, timezone
+    update = {"last_activity_at": datetime.now(timezone.utc).isoformat()}
+    if "email" in data: update["email"] = data["email"] or None
+    if "phone" in data: update["phone"] = data["phone"] or None
+    supabase.table("candidates").update(update)\
+        .eq("id", candidate_id).eq("user_id", user_id).execute()
+    return jsonify({"ok": True})
+
+
 @app.route("/api/candidates/<candidate_id>/stage", methods=["PATCH"])
 def move_candidate_stage(candidate_id):
     user_id = get_user(request)
@@ -896,6 +909,78 @@ def chat():
         messages=[{"role": "user", "content": question}],
     )
     return jsonify({"answer": resp.content[0].text, "count": len(rows.data)})
+
+
+@app.route("/api/cron/follow-up-reminders", methods=["GET", "POST"])
+def cron_follow_up_reminders():
+    secret = request.headers.get("X-Cron-Secret") or request.args.get("secret", "")
+    expected = os.environ.get("CRON_SECRET", "")
+    if not expected or secret != expected:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    from datetime import datetime, timezone, timedelta
+    from collections import defaultdict
+    import requests as _req
+
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    rows = supabase.table("candidates")\
+        .select("id, name, score, grade, user_id, last_activity_at")\
+        .eq("pipeline_stage", "contacted")\
+        .lt("last_activity_at", cutoff)\
+        .execute()
+
+    if not rows.data:
+        return jsonify({"ok": True, "sent": 0, "stale": 0})
+
+    by_user: dict = defaultdict(list)
+    for c in rows.data:
+        by_user[c["user_id"]].append(c)
+
+    resend_key = os.environ.get("RESEND_API_KEY", "")
+    sent = 0
+    for user_id, candidates in by_user.items():
+        try:
+            user_resp = supabase.auth.admin.get_user_by_id(user_id)
+            email = user_resp.user.email if user_resp and user_resp.user else None
+            if not email or not resend_key:
+                continue
+            rows_html = "".join(
+                f"<tr><td style='padding:6px 12px;border-bottom:1px solid #1e293b'>{c['name']}</td>"
+                f"<td style='padding:6px 12px;border-bottom:1px solid #1e293b;text-align:center'>{c['score']}</td>"
+                f"<td style='padding:6px 12px;border-bottom:1px solid #1e293b;color:#64748b'>"
+                f"{round((datetime.now(timezone.utc) - datetime.fromisoformat(c['last_activity_at'].replace('Z','+00:00'))).days)} days ago"
+                f"</td></tr>"
+                for c in sorted(candidates, key=lambda x: x["score"], reverse=True)
+            )
+            html = f"""
+<div style="font-family:-apple-system,sans-serif;background:#0d0d0d;color:#e2e8f0;padding:32px;max-width:520px;margin:0 auto;border-radius:12px">
+  <div style="color:#81e4c4;font-size:12px;font-weight:700;letter-spacing:2px;text-transform:uppercase;margin-bottom:8px">El Jefe AI</div>
+  <h1 style="font-size:20px;font-weight:700;margin:0 0 8px">Follow-up reminder</h1>
+  <p style="color:#64748b;font-size:14px;margin:0 0 24px">
+    {len(candidates)} candidate{'s' if len(candidates) > 1 else ''} in <strong style="color:#38bdf8">Contacted</strong> with no activity for 7+ days.
+  </p>
+  <table style="width:100%;border-collapse:collapse;font-size:13px">
+    <thead><tr style="color:#475569;font-size:11px;text-transform:uppercase;letter-spacing:1px">
+      <th style="padding:4px 12px;text-align:left">Candidate</th>
+      <th style="padding:4px 12px">Score</th>
+      <th style="padding:4px 12px;text-align:left">Last activity</th>
+    </tr></thead>
+    <tbody>{rows_html}</tbody>
+  </table>
+  <a href="https://eljefe-ai-frontend-681n.vercel.app" style="display:inline-block;margin-top:24px;background:#81e4c4;color:#0d0d0d;padding:10px 20px;border-radius:8px;font-weight:700;font-size:13px;text-decoration:none">Open El Jefe AI →</a>
+</div>"""
+            _req.post("https://api.resend.com/emails",
+                headers={"Authorization": f"Bearer {resend_key}", "Content-Type": "application/json"},
+                json={"from": "El Jefe AI <noreply@eljefe.ai>", "to": [email],
+                      "subject": f"⏰ {len(candidates)} candidate{'s' if len(candidates) > 1 else ''} need a follow-up",
+                      "html": html},
+                timeout=10,
+            )
+            sent += 1
+        except Exception:
+            continue
+
+    return jsonify({"ok": True, "sent": sent, "stale": len(rows.data)})
 
 
 if __name__ == "__main__":
