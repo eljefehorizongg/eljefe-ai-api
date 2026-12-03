@@ -218,7 +218,7 @@ def get_stats():
 @app.route("/api/candidates/<candidate_id>/inmail", methods=["POST"])
 def draft_inmail(candidate_id):
     user_id = get_user(request)
-    candidate = supabase.table("candidates").select("*, projects(title, jd_text)")\
+    candidate = supabase.table("candidates").select("*, projects(title, jd_text, company_name, disclose_company)")\
         .eq("id", candidate_id).eq("user_id", user_id).single().execute()
     if not candidate.data:
         return jsonify({"error": "Not found"}), 404
@@ -226,8 +226,10 @@ def draft_inmail(candidate_id):
     signoff = os.environ.get("CONSULTANT_NAME", "Jeffrey")
     c       = candidate.data
     project = c.get("projects") or {}
-    role_title = project.get("title", "")
-    jd         = (project.get("jd_text") or "")[:2500]
+    role_title      = project.get("title", "")
+    jd              = (project.get("jd_text") or "")[:2500]
+    company_name    = project.get("company_name") or ""
+    disclose        = bool(project.get("disclose_company"))
 
     name  = c.get("name", "there")
     first = name.split()[0] if name else "there"
@@ -237,10 +239,24 @@ def draft_inmail(candidate_id):
     if c.get("skills"):     candidate_ctx += f"Skills: {', '.join(c['skills'])}\n"
     if c.get("gap_note"):   candidate_ctx += f"Note: {c['gap_note']}\n"
 
+    if disclose and company_name:
+        client_line = (
+            f"I am currently working with {company_name}, who is {{one-line situation drawn from the JD}}.\n\n"
+            "They are {{one or two sentences selling the company — culture, mission, growth, or market position, "
+            "drawn from the JD or general knowledge of the company}}.\n\n"
+        )
+        client_rule = f"- The hiring company is {company_name}. Name it and briefly sell it (culture, mission, opportunity)."
+    else:
+        client_line = (
+            "I am currently working with a {anonymised client descriptor e.g. 'Leading "
+            "Technology Company in Singapore'}, who is {one-line situation drawn from the JD}.\n\n"
+        )
+        client_rule = "- DO NOT name the actual hiring client — describe it generically from the JD."
+
     from screening import client as ai_client
     resp = ai_client.messages.create(
         model="claude-haiku-4-5",
-        max_tokens=550,
+        max_tokens=600,
         system=(
             f"You are {signoff}, a specialist recruiter. "
             "You write warm, professional LinkedIn InMails in a fixed house style. "
@@ -252,8 +268,7 @@ def draft_inmail(candidate_id):
             "exactly (keep the paragraph breaks and the fixed phrases):\n\n"
             f"Hi {first},\n\n"
             "Hope you are well!\n\n"
-            "I am currently working with a {anonymised client descriptor e.g. 'Leading "
-            "Technology Company in Singapore'}, who is {one-line situation drawn from the JD}.\n\n"
+            + client_line +
             f"We're looking for a {role_title}, someone with {{two or three clauses describing "
             "the ideal capabilities, drawn from the job description}}.\n\n"
             "Your experience as {their background, drawn from the profile below} is a strong fit for what we need.\n\n"
@@ -264,7 +279,7 @@ def draft_inmail(candidate_id):
             f"{signoff}\n\n"
             "RULES:\n"
             "- Keep the exact structure and the fixed phrases.\n"
-            "- DO NOT name the actual hiring client — describe it generically from the JD.\n"
+            f"- {client_rule}\n"
             "- British English, no emojis, no subject line. Output only the message.\n\n"
             f"=== CANDIDATE ===\n{candidate_ctx}\n"
             f"=== ROLE ===\nTitle: {role_title}\nJob description:\n{jd}"
@@ -276,7 +291,7 @@ def draft_inmail(candidate_id):
 @app.route("/api/candidates/<candidate_id>/whatsapp", methods=["POST"])
 def draft_whatsapp(candidate_id):
     user_id = get_user(request)
-    candidate = supabase.table("candidates").select("*, projects(title, jd_text)")\
+    candidate = supabase.table("candidates").select("*, projects(title, jd_text, company_name, disclose_company)")\
         .eq("id", candidate_id).eq("user_id", user_id).single().execute()
     if not candidate.data:
         return jsonify({"error": "Not found"}), 404
@@ -284,8 +299,10 @@ def draft_whatsapp(candidate_id):
     signoff = os.environ.get("CONSULTANT_NAME", "Jeffrey")
     c       = candidate.data
     project = c.get("projects") or {}
-    role_title = project.get("title", "")
-    jd         = (project.get("jd_text") or "")[:1500]
+    role_title      = project.get("title", "")
+    jd              = (project.get("jd_text") or "")[:1500]
+    company_name    = project.get("company_name") or ""
+    disclose        = bool(project.get("disclose_company"))
 
     name  = c.get("name", "there")
     first = name.split()[0] if name else "there"
@@ -293,6 +310,12 @@ def draft_whatsapp(candidate_id):
     candidate_ctx  = f"Name: {name}\n"
     if c.get("assessment"): candidate_ctx += f"Profile: {c['assessment']}\n"
     if c.get("skills"):     candidate_ctx += f"Skills: {', '.join(c['skills'])}\n"
+
+    company_instruction = (
+        f"The role is at {company_name}. Mention the company name naturally."
+        if (disclose and company_name) else
+        "Do NOT name the hiring company — keep it anonymous."
+    )
 
     from screening import client as ai_client
     resp = ai_client.messages.create(
@@ -308,7 +331,7 @@ def draft_whatsapp(candidate_id):
             f"Write a WhatsApp message to {first} about a {role_title} role.\n\n"
             "Keep it to 3-4 short lines: greet them by first name, mention you came across their "
             "background and thought of them for a role, name the role type, ask if they're open to a "
-            "quick chat. Casual tone, British English, no subject line, no sign-off needed.\n\n"
+            f"quick chat. Casual tone, British English, no subject line, no sign-off needed. {company_instruction}\n\n"
             f"=== CANDIDATE ===\n{candidate_ctx}\n"
             f"=== ROLE ===\nTitle: {role_title}\nJob description:\n{jd}"
         )}],
@@ -416,8 +439,10 @@ def suggest_project_meta():
     from screening import client as ai_client
     import json as _json
 
-    CATEGORIES = ["Product", "Engineering", "Sales", "Marketing", "Finance",
-                  "Operations", "HR", "Legal", "Executive", "Other"]
+    CATEGORIES = ["Product", "Engineering", "IT", "Data & Analytics", "AI", "Design",
+                  "Project Management", "Sales", "Marketing", "Finance", "Operations",
+                  "HR", "Legal", "Consulting", "Healthcare", "Customer Success",
+                  "Transformation", "Executive", "Other"]
 
     SALARY_BANDS = ["Under $80k", "$80k–$120k", "$120k–$160k", "$160k–$200k", "$200k+", "Executive / negotiable"]
 
@@ -453,9 +478,11 @@ def create_project():
         "jd_text": data.get("jd_text", ""),
         "hiring_manager_notes": data.get("hiring_manager_notes", ""),
     }
-    for field in ("role_category", "location", "industry", "salary_band"):
+    for field in ("role_category", "location", "industry", "salary_band", "company_name"):
         if data.get(field):
             row[field] = data[field]
+    if "disclose_company" in data:
+        row["disclose_company"] = bool(data["disclose_company"])
     res = supabase.table("projects").insert(row).execute()
     return jsonify(res.data[0]), 201
 
@@ -468,11 +495,30 @@ def get_project(project_id):
     return jsonify({"project": project.data, "candidates": candidates.data})
 
 
+@app.route("/api/projects/<project_id>/similar-candidates", methods=["GET"])
+def similar_candidates(project_id):
+    user_id = get_user(request)
+    proj = supabase.table("projects").select("role_category").eq("id", project_id).eq("user_id", user_id).single().execute()
+    if not proj.data:
+        return jsonify({"candidates": [], "count": 0})
+    role_category = proj.data.get("role_category")
+    if not role_category:
+        return jsonify({"candidates": [], "count": 0})
+    # Find other projects with same category
+    other_projects = supabase.table("projects").select("id").eq("user_id", user_id).eq("role_category", role_category).neq("id", project_id).execute()
+    if not other_projects.data:
+        return jsonify({"candidates": [], "count": 0})
+    other_ids = [p["id"] for p in other_projects.data]
+    # Get A/B grade candidates from those projects
+    cands = supabase.table("candidates").select("id, name, score, grade, assessment, project_id").in_("project_id", other_ids).in_("grade", ["A", "B"]).order("score", desc=True).limit(10).execute()
+    return jsonify({"candidates": cands.data or [], "count": len(cands.data or [])})
+
+
 @app.route("/api/projects/<project_id>", methods=["PATCH"])
 def update_project(project_id):
     user_id = get_user(request)
     data = request.json
-    allowed = {k: data[k] for k in ("title", "jd_text", "hiring_manager_notes", "role_category", "location", "industry", "salary_band") if k in data}
+    allowed = {k: data[k] for k in ("title", "jd_text", "hiring_manager_notes", "role_category", "location", "industry", "salary_band", "company_name", "disclose_company") if k in data}
     res = supabase.table("projects").update(allowed).eq("id", project_id).eq("user_id", user_id).execute()
     return jsonify(res.data[0])
 
