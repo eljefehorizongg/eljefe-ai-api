@@ -321,11 +321,21 @@ def mark_candidate_sent(candidate_id):
     user_id = get_user(request)
     contact_type = (request.json or {}).get("type", "inmail")
     from datetime import datetime, timezone
-    supabase.table("candidates").update({
+    # Fetch current stage so we only promote forward (never demote from interview/offer/placed)
+    current = supabase.table("candidates").select("pipeline_stage")\
+        .eq("id", candidate_id).eq("user_id", user_id).single().execute()
+    current_stage = (current.data or {}).get("pipeline_stage", "screening")
+    promote = current_stage == "screening"
+    update = {
         "contacted_at":   datetime.now(timezone.utc).isoformat(),
         "contacted_type": contact_type,
-    }).eq("id", candidate_id).eq("user_id", user_id).execute()
-    return jsonify({"ok": True})
+        "last_activity_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if promote:
+        update["pipeline_stage"] = "contacted"
+    supabase.table("candidates").update(update)\
+        .eq("id", candidate_id).eq("user_id", user_id).execute()
+    return jsonify({"ok": True, "promoted": promote})
 
 
 @app.route("/api/candidates/<candidate_id>/feedback", methods=["PATCH"])
