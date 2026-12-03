@@ -439,7 +439,7 @@ def suggest_project_meta():
     from screening import client as ai_client
     import json as _json
 
-    CATEGORIES = ["Product", "Engineering", "IT", "Data & Analytics", "AI", "Design",
+    CATEGORIES = ["Product", "Engineering", "IT", "Data & Analytics", "Design",
                   "Project Management", "Sales", "Marketing", "Finance", "Operations",
                   "HR", "Legal", "Consulting", "Healthcare", "Customer Success",
                   "Transformation", "Executive", "Other"]
