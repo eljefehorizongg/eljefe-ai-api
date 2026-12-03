@@ -444,7 +444,7 @@ def suggest_project_meta():
                   "HR", "Legal", "Consulting", "Healthcare", "Customer Success",
                   "Transformation", "Executive", "Other"]
 
-    SALARY_BANDS = ["Under $80k", "$80k–$120k", "$120k–$160k", "$160k–$200k", "$200k+", "Executive / negotiable"]
+    SALARY_BANDS = ["Under $40k", "$40k–$60k", "$60k–$80k", "$80k–$120k", "$120k–$160k", "$160k–$200k", "$200k+", "Executive / negotiable"]
 
     resp = ai_client.messages.create(
         model="claude-haiku-4-5",
