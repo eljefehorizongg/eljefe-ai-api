@@ -326,10 +326,12 @@ def mark_candidate_sent(candidate_id):
         .eq("id", candidate_id).eq("user_id", user_id).single().execute()
     current_stage = (current.data or {}).get("pipeline_stage", "screening")
     promote = current_stage == "screening"
+    label = "InMail sent" if contact_type == "inmail" else "WhatsApp sent"
     update = {
         "contacted_at":   datetime.now(timezone.utc).isoformat(),
         "contacted_type": contact_type,
         "last_activity_at": datetime.now(timezone.utc).isoformat(),
+        "last_activity_label": label,
     }
     if promote:
         update["pipeline_stage"] = "contacted"
@@ -346,6 +348,7 @@ def update_candidate_feedback(candidate_id):
     supabase.table("candidates").update({
         "interview_feedback": data.get("feedback"),
         "last_activity_at": datetime.now(timezone.utc).isoformat(),
+        "last_activity_label": "Interview feedback added",
     }).eq("id", candidate_id).eq("user_id", user_id).execute()
     return jsonify({"ok": True})
 
@@ -358,6 +361,7 @@ def update_candidate_notes(candidate_id):
     supabase.table("candidates").update({
         "candidate_notes": data.get("notes"),
         "last_activity_at": datetime.now(timezone.utc).isoformat(),
+        "last_activity_label": "Note added",
     }).eq("id", candidate_id).eq("user_id", user_id).execute()
     return jsonify({"ok": True})
 
@@ -384,7 +388,14 @@ def move_candidate_stage(candidate_id):
         return jsonify({"error": "Invalid stage"}), 400
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat()
-    updates: dict = {"pipeline_stage": stage, "last_activity_at": now}
+    stage_labels = {
+        "screening": "Moved to Screening",
+        "contacted": "Moved to Contacted",
+        "interview": "Moved to Interview",
+        "offer": "Moved to Offer",
+        "placed": "Placed",
+    }
+    updates: dict = {"pipeline_stage": stage, "last_activity_at": now, "last_activity_label": stage_labels[stage]}
     if stage == "contacted":
         updates["contacted_at"] = now
         updates["contacted_type"] = "inmail"
@@ -516,6 +527,7 @@ def screen_candidate():
         "email": pii_result.get("email"),
         "phone": pii_result.get("phone"),
         "last_activity_at": now,
+        "last_activity_label": "Screened",
     }
     if linkedin_url:
         row["linkedin_url"] = linkedin_url
