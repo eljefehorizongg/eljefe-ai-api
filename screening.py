@@ -30,8 +30,11 @@ def parse_json(text: str) -> dict:
     return json.loads(text)
 
 
-def screen_cv(jd_text: str, cv_text: str, jd_cache_key: str = None) -> dict:
-    system = [{"type": "text", "text": SCREEN_SYSTEM + f"\n\nJOB DESCRIPTION:\n{jd_text}",
+def screen_cv(jd_text: str, cv_text: str, jd_cache_key: str = None, hiring_manager_notes: str = "") -> dict:
+    combined_jd = jd_text
+    if hiring_manager_notes:
+        combined_jd += f"\n\nSCREENING CRITERIA (treat as hard requirements when scoring):\n{hiring_manager_notes}"
+    system = [{"type": "text", "text": SCREEN_SYSTEM + f"\n\nJOB DESCRIPTION:\n{combined_jd}",
                "cache_control": {"type": "ephemeral"}}]
     response = client.messages.create(
         model=MODEL,

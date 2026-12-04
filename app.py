@@ -540,8 +540,9 @@ def screen_candidate():
     if not deduct_credit(user_id, "screen"):
         return jsonify({"error": "Insufficient credits"}), 402
 
-    project = supabase.table("projects").select("jd_text").eq("id", project_id).eq("user_id", user_id).single().execute()
+    project = supabase.table("projects").select("jd_text, hiring_manager_notes").eq("id", project_id).eq("user_id", user_id).single().execute()
     jd_text = project.data["jd_text"]
+    hiring_manager_notes = project.data.get("hiring_manager_notes") or ""
 
     file = request.files.get("cv_file")
     if file:
@@ -555,7 +556,7 @@ def screen_candidate():
     pii_result = extract_contacts_and_strip_pii(raw_text)
     cv_text = pii_result["cv_text"]
 
-    result = screen_cv(jd_text, cv_text)
+    result = screen_cv(jd_text, cv_text, hiring_manager_notes=hiring_manager_notes)
 
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat()
