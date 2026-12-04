@@ -690,7 +690,7 @@ def format_cv(candidate_id):
             .eq("user_id", user_id)\
             .eq("template_type", t_type)\
             .maybe_single().execute()
-        if tmpl.data and tmpl.data.get("content"):
+        if tmpl and tmpl.data and tmpl.data.get("content"):
             template_text = tmpl.data["content"]
             break
 
