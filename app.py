@@ -665,11 +665,39 @@ def screen_page():
         return jsonify({"error": str(e)}), 500
 
 
+FORMAT_CV_SCHEMA = """{
+  "name": "Full name (or 'Candidate A' for sell-in)",
+  "position": "Current or most recent job title",
+  "location": "City only",
+  "availability": "Notice period or availability; empty string if not stated",
+  "pitch_bullets": [
+    "Bullet 1 — most impressive credential/achievement specific to the role",
+    "Bullet 2 — key achievement with numbers or scope",
+    "Bullet 3 — direct role-fit or domain expertise"
+  ],
+  "experience": [
+    {
+      "company": "Employer name (or generic descriptor for sell-in)",
+      "dates": "Overall span e.g. Jan 2019 - Present",
+      "roles": [
+        {"title": "Job title", "dates": "Mon YYYY - Mon YYYY", "bullets": ["Achievement..."]}
+      ]
+    }
+  ],
+  "education": [
+    {"qualification": "Degree name", "institution": "University (empty string for sell-in)", "dates": "YYYY - YYYY"}
+  ],
+  "languages": ["Language (Level)"],
+  "certifications": ["Certification name"],
+  "competencies": ["skill area"]
+}"""
+
+
 @app.route("/api/candidates/<candidate_id>/format-cv", methods=["POST"])
 def format_cv(candidate_id):
     user_id = get_user(request)
     data = request.json or {}
-    mode = data.get("mode", "sellin")  # sellin = anonymised sell-in, formatted = named
+    mode = data.get("mode", "sellin")  # sellin = anonymised sell-in; full = named
 
     candidate = supabase.table("candidates")\
         .select("cv_text, name, projects(jd_text)")\
@@ -682,7 +710,7 @@ def format_cv(candidate_id):
     if len(cv_text) < 100:
         return jsonify({"error": "No CV text found — please upload their CV first."}), 404
 
-    # Fetch user's template (prefer mode-matched, fall back to other, then default)
+    # Fetch user's template (prefer mode-matched, fall back to either)
     template_text = None
     for t_type in (("sellin_cv", "formatted_cv") if mode == "sellin" else ("formatted_cv", "sellin_cv")):
         tmpl = supabase.table("user_templates")\
@@ -697,63 +725,77 @@ def format_cv(candidate_id):
     anonymise = (mode == "sellin")
 
     system = (
-        "You are an expert recruiter reformatting a candidate CV for client presentation.\n\n"
+        "You are an expert recruiter reformatting a candidate CV into a structured JSON for client presentation.\n\n"
         "RULES:\n"
         "• Use ONLY information in the CV. Never invent employers, dates, numbers or skills.\n"
         "• Remove ALL contact details: no email, phone, address, LinkedIn/GitHub URLs, photo, DOB, nationality, ID numbers.\n"
         "• Experience in reverse-chronological order. Use 'Present' for current roles.\n"
-        "• Group all roles at the same employer into ONE entry, roles newest-first.\n"
-        "• Write the recruiter summary in third person, specific and achievement-led — no fluff.\n"
-        "• Tighten bullets: strong action verbs, consistent past tense for past roles, present for current.\n"
+        "• Group all roles at the same employer into ONE experience entry, roles newest-first.\n"
+        "• Tighten bullets: strong action verbs, past tense for past roles, present tense for current role.\n"
         "• Do NOT add any fact, number, tool or achievement not stated in the CV.\n"
         "• NEVER claim language fluency beyond what the CV states (fluent ≠ native).\n"
-        "• Omit sections that have no content.\n"
+        "• competencies: 5–10 short skill areas, most relevant first; deduplicate.\n"
+        "• Omit sections with no content (empty list).\n"
     )
 
     if anonymise:
         system += (
             "\nANONYMISATION (sell-in mode):\n"
-            "• Replace the candidate's name with 'Candidate A'.\n"
-            "• In experience entries, replace employer names with generic descriptors "
+            "• Set name to 'Candidate A'.\n"
+            "• In experience entries, replace company names with generic descriptors "
             "(e.g. 'Global Investment Bank', 'Big 4 Consulting Firm', 'Leading Technology Company', "
             "'International Professional Services Firm', 'ASX-Listed Financial Services Group').\n"
-            "• Remove all educational institution names.\n"
-            "• EXCEPTION: In the professional summary / pitch bullets ONLY, you may name specific "
-            "employers where it strongly sells the candidate (e.g. 'with P&L ownership at Goldman Sachs').\n"
+            "• Set all education institution fields to empty string.\n"
+            "• EXCEPTION: In pitch_bullets you MAY name specific employers where it strongly sells "
+            "the candidate (e.g. 'P&L ownership at Goldman Sachs').\n"
+        )
+
+    if jd_text:
+        system += (
+            "\nPITCH BULLETS — 3 bullets tailored to the job description:\n"
+            "• Reference concrete, specific achievements or credentials from the CV.\n"
+            "• Tailor every bullet explicitly to the JD requirements.\n"
+            "• Lead with the most impressive fact (years, scope, numbers, outcomes).\n"
+            "• 1–2 sentences each. Cover: domain expertise, a key achievement, direct role-fit.\n"
+            "• NEVER claim a JD requirement the CV doesn't evidence.\n"
+            f"\nJOB DESCRIPTION:\n{jd_text[:2000]}\n"
+        )
+    else:
+        system += (
+            "\nPITCH BULLETS: No JD supplied — write 3 bullets selling the candidate's strongest "
+            "credentials in general (domain expertise, key achievement, certifications/languages).\n"
         )
 
     if template_text:
         system += (
-            "\nTEMPLATE STRUCTURE:\n"
-            "The recruiter has provided their agency's CV template below. "
-            "Follow its section order and headings exactly. Omit sections that have no content.\n\n"
-            + template_text[:3000]
+            "\nAGENCY TEMPLATE (for reference on section structure/wording style — "
+            "follow the spirit of this template in how you write the experience bullets and section content):\n"
+            + template_text[:2000] + "\n"
         )
-    else:
-        system += (
-            "\nFORMAT — use this standard layout:\n"
-            "NAME | POSITION | LOCATION | AVAILABILITY\n\n"
-            "PROFESSIONAL SUMMARY\n• [pitch bullet 1]\n• [pitch bullet 2]\n• [pitch bullet 3]\n\n"
-            "PROFESSIONAL EXPERIENCE\n[reverse-chron, grouped by employer]\n\n"
-            "EDUCATION\n\nCERTIFICATIONS\n\nTECHNICAL COMPETENCIES\n\nLANGUAGES\n"
-        )
-
-    if jd_text:
-        system += f"\n\nJOB DESCRIPTION (tailor pitch bullets to this role):\n{jd_text[:2000]}"
 
     try:
-        import anthropic as _anthropic
+        import anthropic as _anthropic, json as _json, re as _re
         _client = _anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
         response = _client.messages.create(
-            model="claude-haiku-4-5",
-            max_tokens=4000,
+            model="claude-opus-4-5",
+            max_tokens=6000,
             system=system,
-            messages=[{"role": "user", "content": f"Reformat this CV:\n\n{cv_text}"}],
+            messages=[{"role": "user", "content": (
+                f"Format this CV and return ONLY valid JSON matching this exact schema:\n{FORMAT_CV_SCHEMA}\n\nCV:\n{cv_text}"
+            )}],
         )
-        formatted = response.content[0].text.strip()
-        return jsonify({"formatted_cv": formatted, "used_template": bool(template_text)})
+        text = response.content[0].text.strip()
+        match = _re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
+        if match:
+            text = match.group(1).strip()
+        cv_data = _json.loads(text)
+        return jsonify({
+            "cv_data": cv_data,
+            "pitch_bullets": cv_data.get("pitch_bullets") or [],
+            "used_template": bool(template_text),
+        })
     except Exception as exc:
-        app.logger.error(f"format-cv Claude error: {exc}", exc_info=True)
+        app.logger.error(f"format-cv error: {exc}", exc_info=True)
         return jsonify({"error": str(exc)}), 500
 
 
