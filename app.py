@@ -1034,6 +1034,32 @@ def save_template():
     return jsonify({"ok": True})
 
 
+def _extract_docx_branding(raw: bytes):
+    """Return (header_data_url, footer_data_url) extracted from a .docx, or (None, None)."""
+    try:
+        import io as _io, base64 as _b64
+        from docx import Document as _Document
+        doc = _Document(_io.BytesIO(raw))
+        results = {}
+        for key, getter in [("header", lambda s: s.header.part), ("footer", lambda s: s.footer.part)]:
+            for section in doc.sections:
+                try:
+                    part = getter(section)
+                    for rel in part.rels.values():
+                        if "image" in rel.reltype.lower():
+                            blob = rel.target_part.blob
+                            mime = rel.target_part.content_type or "image/png"
+                            results[key] = f"data:{mime};base64,{_b64.b64encode(blob).decode()}"
+                            break
+                    if key in results:
+                        break
+                except Exception:
+                    continue
+        return results.get("header"), results.get("footer")
+    except Exception:
+        return None, None
+
+
 @app.route("/api/templates/upload", methods=["POST"])
 def upload_cv_template():
     import io
@@ -1052,19 +1078,27 @@ def upload_cv_template():
         import pdfplumber
         with pdfplumber.open(io.BytesIO(raw)) as pdf:
             content = "\n".join(page.extract_text() or "" for page in pdf.pages)
+        header_image, footer_image = None, None
     elif filename.endswith(".docx"):
         from docx import Document
         doc = Document(io.BytesIO(raw))
         content = "\n".join(para.text for para in doc.paragraphs)
+        header_image, footer_image = _extract_docx_branding(raw)
     else:
         return jsonify({"error": "Only .docx and .pdf files are supported"}), 400
 
     content = content.strip()
-    for t_type, t_content in [
+    rows = [
         (template_type, content),
         (f"{template_type}_filename", file.filename or ""),
         (f"{template_type}_chars", str(len(content))),
-    ]:
+    ]
+    if header_image:
+        rows.append(("cv_header_image", header_image))
+    if footer_image:
+        rows.append(("cv_footer_image", footer_image))
+
+    for t_type, t_content in rows:
         supabase.table("user_templates").upsert({
             "user_id": user_id,
             "template_type": t_type,
@@ -1072,7 +1106,7 @@ def upload_cv_template():
             "updated_at": "now()",
         }, on_conflict="user_id,template_type").execute()
 
-    return jsonify({"ok": True, "chars": len(content)})
+    return jsonify({"ok": True, "chars": len(content), "branding_extracted": bool(header_image or footer_image)})
 
 
 @app.route("/api/templates/upload-image", methods=["POST"])
