@@ -742,7 +742,9 @@ def format_cv(candidate_id):
         system += f"\n\nJOB DESCRIPTION (tailor pitch bullets to this role):\n{jd_text[:2000]}"
 
     try:
-        response = client.messages.create(
+        import anthropic as _anthropic
+        _client = _anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
+        response = _client.messages.create(
             model="claude-haiku-4-5",
             max_tokens=4000,
             system=system,
