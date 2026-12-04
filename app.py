@@ -689,9 +689,9 @@ def format_cv(candidate_id):
             .select("content")\
             .eq("user_id", user_id)\
             .eq("template_type", t_type)\
-            .maybe_single().execute()
-        if tmpl and tmpl.data and tmpl.data.get("content"):
-            template_text = tmpl.data["content"]
+            .limit(1).execute()
+        if tmpl.data and len(tmpl.data) > 0 and tmpl.data[0].get("content"):
+            template_text = tmpl.data[0]["content"]
             break
 
     anonymise = (mode == "sellin")
@@ -741,14 +741,18 @@ def format_cv(candidate_id):
     if jd_text:
         system += f"\n\nJOB DESCRIPTION (tailor pitch bullets to this role):\n{jd_text[:2000]}"
 
-    response = client.messages.create(
-        model="claude-haiku-4-5",
-        max_tokens=4000,
-        system=system,
-        messages=[{"role": "user", "content": f"Reformat this CV:\n\n{cv_text}"}],
-    )
-    formatted = response.content[0].text.strip()
-    return jsonify({"formatted_cv": formatted, "used_template": bool(template_text)})
+    try:
+        response = client.messages.create(
+            model="claude-haiku-4-5",
+            max_tokens=4000,
+            system=system,
+            messages=[{"role": "user", "content": f"Reformat this CV:\n\n{cv_text}"}],
+        )
+        formatted = response.content[0].text.strip()
+        return jsonify({"formatted_cv": formatted, "used_template": bool(template_text)})
+    except Exception as exc:
+        app.logger.error(f"format-cv Claude error: {exc}", exc_info=True)
+        return jsonify({"error": str(exc)}), 500
 
 
 @app.route("/api/candidates/<candidate_id>/pitch", methods=["POST"])
