@@ -665,6 +665,92 @@ def screen_page():
         return jsonify({"error": str(e)}), 500
 
 
+@app.route("/api/candidates/<candidate_id>/format-cv", methods=["POST"])
+def format_cv(candidate_id):
+    user_id = get_user(request)
+    data = request.json or {}
+    mode = data.get("mode", "sellin")  # sellin = anonymised sell-in, formatted = named
+
+    candidate = supabase.table("candidates")\
+        .select("cv_text, name, projects(jd_text)")\
+        .eq("id", candidate_id).eq("user_id", user_id)\
+        .single().execute()
+    c = candidate.data
+    cv_text = (c.get("cv_text") or "").strip()
+    jd_text = ((c.get("projects") or {}).get("jd_text") or "").strip()
+
+    if len(cv_text) < 100:
+        return jsonify({"error": "No CV text found — please upload their CV first."}), 404
+
+    # Fetch user's template (prefer mode-matched, fall back to other, then default)
+    template_text = None
+    for t_type in (("sellin_cv", "formatted_cv") if mode == "sellin" else ("formatted_cv", "sellin_cv")):
+        tmpl = supabase.table("user_templates")\
+            .select("content")\
+            .eq("user_id", user_id)\
+            .eq("template_type", t_type)\
+            .maybe_single().execute()
+        if tmpl.data and tmpl.data.get("content"):
+            template_text = tmpl.data["content"]
+            break
+
+    anonymise = (mode == "sellin")
+
+    system = (
+        "You are an expert recruiter reformatting a candidate CV for client presentation.\n\n"
+        "RULES:\n"
+        "• Use ONLY information in the CV. Never invent employers, dates, numbers or skills.\n"
+        "• Remove ALL contact details: no email, phone, address, LinkedIn/GitHub URLs, photo, DOB, nationality, ID numbers.\n"
+        "• Experience in reverse-chronological order. Use 'Present' for current roles.\n"
+        "• Group all roles at the same employer into ONE entry, roles newest-first.\n"
+        "• Write the recruiter summary in third person, specific and achievement-led — no fluff.\n"
+        "• Tighten bullets: strong action verbs, consistent past tense for past roles, present for current.\n"
+        "• Do NOT add any fact, number, tool or achievement not stated in the CV.\n"
+        "• NEVER claim language fluency beyond what the CV states (fluent ≠ native).\n"
+        "• Omit sections that have no content.\n"
+    )
+
+    if anonymise:
+        system += (
+            "\nANONYMISATION (sell-in mode):\n"
+            "• Replace the candidate's name with 'Candidate A'.\n"
+            "• In experience entries, replace employer names with generic descriptors "
+            "(e.g. 'Global Investment Bank', 'Big 4 Consulting Firm', 'Leading Technology Company', "
+            "'International Professional Services Firm', 'ASX-Listed Financial Services Group').\n"
+            "• Remove all educational institution names.\n"
+            "• EXCEPTION: In the professional summary / pitch bullets ONLY, you may name specific "
+            "employers where it strongly sells the candidate (e.g. 'with P&L ownership at Goldman Sachs').\n"
+        )
+
+    if template_text:
+        system += (
+            "\nTEMPLATE STRUCTURE:\n"
+            "The recruiter has provided their agency's CV template below. "
+            "Follow its section order and headings exactly. Omit sections that have no content.\n\n"
+            + template_text[:3000]
+        )
+    else:
+        system += (
+            "\nFORMAT — use this standard layout:\n"
+            "NAME | POSITION | LOCATION | AVAILABILITY\n\n"
+            "PROFESSIONAL SUMMARY\n• [pitch bullet 1]\n• [pitch bullet 2]\n• [pitch bullet 3]\n\n"
+            "PROFESSIONAL EXPERIENCE\n[reverse-chron, grouped by employer]\n\n"
+            "EDUCATION\n\nCERTIFICATIONS\n\nTECHNICAL COMPETENCIES\n\nLANGUAGES\n"
+        )
+
+    if jd_text:
+        system += f"\n\nJOB DESCRIPTION (tailor pitch bullets to this role):\n{jd_text[:2000]}"
+
+    response = client.messages.create(
+        model="claude-haiku-4-5",
+        max_tokens=4000,
+        system=system,
+        messages=[{"role": "user", "content": f"Reformat this CV:\n\n{cv_text}"}],
+    )
+    formatted = response.content[0].text.strip()
+    return jsonify({"formatted_cv": formatted, "used_template": bool(template_text)})
+
+
 @app.route("/api/candidates/<candidate_id>/pitch", methods=["POST"])
 def pitch_candidate(candidate_id):
     user_id = get_user(request)
