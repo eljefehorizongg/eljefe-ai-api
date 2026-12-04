@@ -722,6 +722,21 @@ def format_cv(candidate_id):
             template_text = tmpl.data[0]["content"]
             break
 
+    # Fetch branding images
+    header_image = None
+    footer_image = None
+    for img_type in ("cv_header_image", "cv_footer_image"):
+        img_row = supabase.table("user_templates")\
+            .select("content")\
+            .eq("user_id", user_id)\
+            .eq("template_type", img_type)\
+            .limit(1).execute()
+        if img_row.data and img_row.data[0].get("content"):
+            if img_type == "cv_header_image":
+                header_image = img_row.data[0]["content"]
+            else:
+                footer_image = img_row.data[0]["content"]
+
     anonymise = (mode == "sellin")
 
     system = (
@@ -793,6 +808,8 @@ def format_cv(candidate_id):
             "cv_data": cv_data,
             "pitch_bullets": cv_data.get("pitch_bullets") or [],
             "used_template": bool(template_text),
+            "header_image": header_image,
+            "footer_image": footer_image,
         })
     except Exception as exc:
         app.logger.error(f"format-cv error: {exc}", exc_info=True)
@@ -1056,6 +1073,32 @@ def upload_cv_template():
         }, on_conflict="user_id,template_type").execute()
 
     return jsonify({"ok": True, "chars": len(content)})
+
+
+@app.route("/api/templates/upload-image", methods=["POST"])
+def upload_branding_image():
+    import base64
+    user_id = get_user(request)
+    template_type = request.form.get("template_type", "").strip()
+    if template_type not in ("cv_header_image", "cv_footer_image"):
+        return jsonify({"error": "Invalid template type"}), 400
+    file = request.files.get("file")
+    if not file:
+        return jsonify({"error": "No file provided"}), 400
+    mime = file.content_type or "image/png"
+    if not mime.startswith("image/"):
+        return jsonify({"error": "File must be a PNG or JPG image"}), 400
+    raw = file.read()
+    if len(raw) > 2_000_000:
+        return jsonify({"error": "Image too large — please use an image under 2MB"}), 400
+    data_url = f"data:{mime};base64,{base64.b64encode(raw).decode()}"
+    supabase.table("user_templates").upsert({
+        "user_id": user_id,
+        "template_type": template_type,
+        "content": data_url,
+        "updated_at": "now()",
+    }, on_conflict="user_id,template_type").execute()
+    return jsonify({"ok": True, "size": len(raw)})
 
 
 @app.route("/api/chat", methods=["POST"])
