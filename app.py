@@ -580,15 +580,205 @@ def preview_similar_candidates(project_id):
         if 0 <= idx < len(pool) and a.get("score", 0) >= 72:
             c = pool[idx]
             result.append({
-                "id": c["id"],
-                "name": c["name"],
-                "fit": a.get("fit", "Good match"),
-                "score": a["score"],
+                "id": c["id"], "name": c["name"],
+                "fit": a.get("fit", "Good match"), "score": a["score"],
                 "reason": a.get("reason", ""),
                 "from_project": proj_titles.get(c["project_id"], "previous role"),
+                "source": "screened",
             })
 
+    # Also check talent pool
+    tp_res = supabase.table("talent_pool").select("id, name, cv_text, extracted_role")\
+        .eq("user_id", user_id).execute()
+    tp_pool = [t for t in (tp_res.data or []) if t["name"].lower() not in existing_names][:5]
+
+    if tp_pool:
+        tp_items = "\n---\n".join([
+            f"CANDIDATE {i+1}: {t['name']}\nRole: {t.get('extracted_role','')}\n{(t.get('cv_text') or '')[:400]}"
+            for i, t in enumerate(tp_pool)
+        ])
+        try:
+            tp_resp = ai_client.messages.create(
+                model=MODEL, max_tokens=400,
+                system='Score each candidate against the job. Return ONLY a JSON array: [{"index": 1, "fit": "Strong match", "score": 0-100, "reason": "one short line"}]. fit must be "Strong match", "Good match", or "Partial match".',
+                messages=[{"role": "user", "content": f"JOB:\n{jd_text[:800]}\n\nCANDIDATES:\n{tp_items}"}]
+            )
+            tp_text = tp_resp.content[0].text
+            tp_assessments = _json.loads(tp_text[tp_text.find("["):tp_text.rfind("]") + 1])
+            for a in tp_assessments:
+                idx = a.get("index", 0) - 1
+                if 0 <= idx < len(tp_pool) and a.get("score", 0) >= 72:
+                    t = tp_pool[idx]
+                    result.append({
+                        "id": t["id"], "name": t["name"],
+                        "fit": a.get("fit", "Good match"), "score": a["score"],
+                        "reason": a.get("reason", ""),
+                        "from_project": "Talent Pool",
+                        "source": "talent_pool",
+                    })
+        except Exception:
+            pass
+
+    result.sort(key=lambda x: x["score"], reverse=True)
     return jsonify({"candidates": result})
+
+
+# --- Talent Pool ---
+
+@app.route("/api/talent-pool", methods=["GET"])
+def get_talent_pool():
+    user_id = get_user(request)
+    res = supabase.table("talent_pool").select("id, name, extracted_role, extracted_skills, created_at")\
+        .eq("user_id", user_id).order("created_at", desc=True).execute()
+    return jsonify(res.data or [])
+
+
+@app.route("/api/talent-pool", methods=["POST"])
+def add_talent_pool():
+    user_id = get_user(request)
+    data = request.json or {}
+    row = {
+        "user_id": user_id,
+        "name": data.get("name", "Unknown"),
+        "cv_text": data.get("cv_text", ""),
+        "extracted_role": data.get("extracted_role", ""),
+        "extracted_skills": data.get("extracted_skills", []),
+    }
+    res = supabase.table("talent_pool").insert(row).execute()
+    return jsonify(res.data[0]), 201
+
+
+@app.route("/api/talent-pool/<entry_id>", methods=["DELETE"])
+def delete_talent_pool_entry(entry_id):
+    user_id = get_user(request)
+    supabase.table("talent_pool").delete().eq("id", entry_id).eq("user_id", user_id).execute()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/talent-pool/<entry_id>/screen/<project_id>", methods=["POST"])
+def screen_talent_pool_entry(entry_id, project_id):
+    user_id = get_user(request)
+    entry = supabase.table("talent_pool").select("*")\
+        .eq("id", entry_id).eq("user_id", user_id).single().execute()
+    if not entry.data:
+        return jsonify({"error": "Not found"}), 404
+    if not deduct_credit(user_id, "screen"):
+        return jsonify({"error": "Insufficient credits"}), 402
+    proj = supabase.table("projects").select("jd_text, hiring_manager_notes")\
+        .eq("id", project_id).eq("user_id", user_id).single().execute()
+    if not proj.data:
+        return jsonify({"error": "Project not found"}), 404
+    cv_text = entry.data["cv_text"]
+    from screening import screen_cv as _screen_cv
+    result = _screen_cv(proj.data["jd_text"], cv_text, hiring_manager_notes=proj.data.get("hiring_manager_notes") or "")
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).isoformat()
+    row = {
+        "project_id": project_id, "user_id": user_id,
+        "name": result.get("name", entry.data["name"]),
+        "source": "talent_pool", "cv_text": cv_text,
+        "score": result.get("score"), "grade": result.get("grade"),
+        "assessment": result.get("assessment"), "gap_note": result.get("gap_note"),
+        "skills": result.get("skills", []),
+        "last_activity_at": now, "last_activity_label": "Screened from Talent Pool",
+    }
+    candidate = supabase.table("candidates").insert(row).execute()
+    proj_count = supabase.table("projects").select("candidate_count").eq("id", project_id).single().execute()
+    supabase.table("projects").update({"candidate_count": (proj_count.data.get("candidate_count") or 0) + 1}).eq("id", project_id).execute()
+    return jsonify(candidate.data[0]), 201
+
+
+# --- CV Inbox ---
+
+@app.route("/api/cv-inbox/route", methods=["POST"])
+def cv_inbox_route():
+    user_id = get_user(request)
+    projects_res = supabase.table("projects").select("id, title, jd_text")\
+        .eq("user_id", user_id).execute()
+    projects = [p for p in (projects_res.data or []) if p.get("jd_text")]
+    if not projects:
+        return jsonify({"results": [], "error": "No jobs found"}), 200
+    files = request.files.getlist("cv_files")
+    if not files:
+        return jsonify({"results": []}), 200
+    cv_entries = []
+    for f in files[:10]:
+        try:
+            raw = extract_text_from_file(f.read(), f.filename)
+            if raw and raw.strip():
+                cv_entries.append({"filename": f.filename, "text": raw.strip()})
+        except Exception:
+            pass
+    if not cv_entries:
+        return jsonify({"results": []}), 200
+    from screening import client as ai_client, MODEL
+    import json as _json
+    jobs_block = "\n".join([f'{i+1}. [{p["id"]}] {p["title"]}: {(p.get("jd_text") or "")[:200]}' for i, p in enumerate(projects)])
+    cvs_block = "\n---\n".join([f'CV {i+1}:\n{e["text"][:1500]}' for i, e in enumerate(cv_entries)])
+    try:
+        resp = ai_client.messages.create(
+            model=MODEL, max_tokens=1000,
+            system='For each CV, extract name and match to best job. Return ONLY JSON array: [{"cv_index":1,"name":"Full Name","extracted_role":"their current role","extracted_skills":["skill1","skill2"],"best_project_id":"uuid or null","confidence":0-100,"reason":"one line why this job fits"}]. Set best_project_id to null if confidence < 50.',
+            messages=[{"role": "user", "content": f"JOBS:\n{jobs_block}\n\nCVs:\n{cvs_block}"}]
+        )
+        text = resp.content[0].text
+        matches = _json.loads(text[text.find("["):text.rfind("]") + 1])
+    except Exception:
+        return jsonify({"results": []}), 200
+    proj_map = {p["id"]: p["title"] for p in projects}
+    all_projects = [{"id": p["id"], "title": p["title"]} for p in projects]
+    results = []
+    for m in matches:
+        idx = m.get("cv_index", 0) - 1
+        if 0 <= idx < len(cv_entries):
+            pid = m.get("best_project_id")
+            results.append({
+                "filename": cv_entries[idx]["filename"],
+                "cv_text": cv_entries[idx]["text"],
+                "name": m.get("name", "Unknown"),
+                "extracted_role": m.get("extracted_role", ""),
+                "extracted_skills": m.get("extracted_skills", []),
+                "best_project_id": pid,
+                "best_project_title": proj_map.get(pid, "") if pid else "",
+                "confidence": m.get("confidence", 0),
+                "reason": m.get("reason", ""),
+                "all_projects": all_projects,
+            })
+    return jsonify({"results": results})
+
+
+@app.route("/api/cv-inbox/screen", methods=["POST"])
+def cv_inbox_screen():
+    user_id = get_user(request)
+    data = request.json or {}
+    project_id = data.get("project_id")
+    cv_text = data.get("cv_text", "")
+    if not project_id or not cv_text:
+        return jsonify({"error": "Missing project_id or cv_text"}), 400
+    if not deduct_credit(user_id, "screen"):
+        return jsonify({"error": "Insufficient credits"}), 402
+    proj = supabase.table("projects").select("jd_text, hiring_manager_notes")\
+        .eq("id", project_id).eq("user_id", user_id).single().execute()
+    if not proj.data:
+        return jsonify({"error": "Project not found"}), 404
+    from screening import screen_cv as _screen_cv, extract_contacts_and_strip_pii as _strip
+    pii = _strip(cv_text)
+    result = _screen_cv(proj.data["jd_text"], pii["cv_text"], hiring_manager_notes=proj.data.get("hiring_manager_notes") or "")
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).isoformat()
+    row = {
+        "project_id": project_id, "user_id": user_id,
+        "name": result.get("name", "Unknown"), "source": "cv_inbox",
+        "cv_text": pii["cv_text"], "email": pii.get("email"), "phone": pii.get("phone"),
+        "score": result.get("score"), "grade": result.get("grade"),
+        "assessment": result.get("assessment"), "gap_note": result.get("gap_note"),
+        "skills": result.get("skills", []),
+        "last_activity_at": now, "last_activity_label": "Screened via CV Inbox",
+    }
+    candidate = supabase.table("candidates").insert(row).execute()
+    proj_count = supabase.table("projects").select("candidate_count").eq("id", project_id).single().execute()
+    supabase.table("projects").update({"candidate_count": (proj_count.data.get("candidate_count") or 0) + 1}).eq("id", project_id).execute()
+    return jsonify(candidate.data[0]), 201
 
 
 @app.route("/api/projects/<project_id>", methods=["PATCH"])
