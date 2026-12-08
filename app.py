@@ -514,6 +514,83 @@ def similar_candidates(project_id):
     return jsonify({"candidates": cands.data or [], "count": len(cands.data or [])})
 
 
+@app.route("/api/projects/<project_id>/preview-similar", methods=["POST"])
+def preview_similar_candidates(project_id):
+    user_id = get_user(request)
+    proj = supabase.table("projects").select("jd_text, role_category, title")\
+        .eq("id", project_id).eq("user_id", user_id).single().execute()
+    if not proj.data:
+        return jsonify({"candidates": []})
+    jd_text = proj.data.get("jd_text", "")
+    role_category = proj.data.get("role_category")
+    if not jd_text or not role_category:
+        return jsonify({"candidates": []})
+
+    other_projects = supabase.table("projects").select("id, title")\
+        .eq("user_id", user_id).eq("role_category", role_category)\
+        .neq("id", project_id).execute()
+    if not other_projects.data:
+        return jsonify({"candidates": []})
+
+    other_ids = [p["id"] for p in other_projects.data]
+    proj_titles = {p["id"]: p["title"] for p in other_projects.data}
+
+    cands = supabase.table("candidates")\
+        .select("id, name, grade, assessment, skills, gap_note, project_id")\
+        .in_("project_id", other_ids)\
+        .in_("grade", ["A", "B"])\
+        .eq("user_id", user_id)\
+        .order("score", desc=True)\
+        .limit(10).execute()
+    if not cands.data:
+        return jsonify({"candidates": []})
+
+    existing = supabase.table("candidates").select("name")\
+        .eq("project_id", project_id).execute()
+    existing_names = {c["name"].lower() for c in (existing.data or [])}
+    pool = [c for c in cands.data if c["name"].lower() not in existing_names][:10]
+    if not pool:
+        return jsonify({"candidates": []})
+
+    from screening import client as ai_client, MODEL
+    import json as _json
+
+    items = "\n---\n".join([
+        f"CANDIDATE {i+1}: {c['name']}\n"
+        f"Profile: {(c.get('assessment') or '')[:300]}\n"
+        f"Skills: {', '.join((c.get('skills') or [])[:8])}\n"
+        f"Gap: {c.get('gap_note') or ''}"
+        for i, c in enumerate(pool)
+    ])
+
+    try:
+        resp = ai_client.messages.create(
+            model=MODEL, max_tokens=600,
+            system='Score each candidate against the job. Return ONLY a JSON array: [{"index": 1, "fit": "Strong match", "score": 0-100, "reason": "one short line"}]. fit must be "Strong match", "Good match", or "Partial match".',
+            messages=[{"role": "user", "content": f"JOB:\n{jd_text[:800]}\n\nCANDIDATES:\n{items}"}]
+        )
+        text = resp.content[0].text
+        assessments = _json.loads(text[text.find("["):text.rfind("]") + 1])
+    except Exception:
+        return jsonify({"candidates": []})
+
+    result = []
+    for a in assessments:
+        idx = a.get("index", 0) - 1
+        if 0 <= idx < len(pool) and a.get("score", 0) >= 72:
+            c = pool[idx]
+            result.append({
+                "id": c["id"],
+                "name": c["name"],
+                "fit": a.get("fit", "Good match"),
+                "score": a["score"],
+                "reason": a.get("reason", ""),
+                "from_project": proj_titles.get(c["project_id"], "previous role"),
+            })
+
+    return jsonify({"candidates": result})
+
+
 @app.route("/api/projects/<project_id>", methods=["PATCH"])
 def update_project(project_id):
     user_id = get_user(request)
