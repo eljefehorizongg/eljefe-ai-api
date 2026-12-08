@@ -178,12 +178,14 @@ def rescreen_suggestion(project_id, candidate_id):
     from screening import screen_cv
     result = screen_cv(project.data["jd_text"], mini_cv)
 
+    now = datetime.now(timezone.utc).isoformat()
     row = {
         "project_id": project_id, "user_id": user_id,
         "name": result.get("name", c["name"]), "source": "re-screened",
         "score": result.get("score"), "grade": result.get("grade"),
         "assessment": result.get("assessment"), "gap_note": result.get("gap_note"),
         "skills": result.get("skills", []),
+        "last_activity_at": now, "last_activity_label": "Re-screened for this role",
     }
     candidate = supabase.table("candidates").insert(row).execute()
     proj = supabase.table("projects").select("candidate_count").eq("id", project_id).single().execute()
