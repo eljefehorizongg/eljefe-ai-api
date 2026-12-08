@@ -1557,7 +1557,10 @@ def create_share(project_id):
 @app.route("/api/share/<token>", methods=["GET"])
 def get_share(token):
     from datetime import datetime as _dt, timezone as _tz
-    share = supabase.table("project_shares").select("*").eq("token", token).single().execute()
+    try:
+        share = supabase.table("project_shares").select("*").eq("token", token).single().execute()
+    except Exception:
+        return jsonify({"error": "Not found"}), 404
     if not share.data:
         return jsonify({"error": "Not found"}), 404
 
@@ -1600,7 +1603,10 @@ def get_share(token):
 @app.route("/api/share/<token>/comment", methods=["POST"])
 def post_share_comment(token):
     from datetime import datetime as _dt, timezone as _tz
-    share = supabase.table("project_shares").select("expires_at").eq("token", token).single().execute()
+    try:
+        share = supabase.table("project_shares").select("expires_at").eq("token", token).single().execute()
+    except Exception:
+        return jsonify({"error": "Not found"}), 404
     if not share.data:
         return jsonify({"error": "Not found"}), 404
     if _dt.fromisoformat(share.data["expires_at"].replace("Z", "+00:00")) < _dt.now(_tz.utc):
