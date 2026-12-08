@@ -25,7 +25,7 @@ def refresh_supabase():
     global supabase
     supabase = create_client(os.getenv("SUPABASE_URL"), os.getenv("SUPABASE_SECRET_KEY"))
 
-CREDIT_COSTS = {"screen": 1, "screen_page": 5, "market_map": 2, "hiring_manager": 1}
+CREDIT_COSTS = {"screen": 1, "screen_page": 5, "market_map": 2, "hiring_manager": 1, "share": 5}
 
 CREDIT_PACKS = {
     "starter": {"credits": 100, "price_cents": 2900,  "price_id": "price_1UfIFLH97w3XO1gYcCfVwpAX"},
@@ -1518,6 +1518,130 @@ def cron_follow_up_reminders():
             continue
 
     return jsonify({"ok": True, "sent": sent, "stale": len(rows.data)})
+
+
+# ── Shareable HM links ────────────────────────────────────────────────────────
+
+@app.route("/api/projects/<project_id>/share", methods=["POST"])
+def create_share(project_id):
+    try:
+        user_id = get_user(request)
+    except ValueError:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    # Verify project belongs to user
+    proj = supabase.table("projects").select("id, title").eq("id", project_id).eq("user_id", user_id).single().execute()
+    if not proj.data:
+        return jsonify({"error": "Project not found"}), 404
+
+    # Check / deduct credits
+    if not deduct_credit(user_id, "share"):
+        return jsonify({"error": "INSUFFICIENT_CREDITS"}), 402
+
+    import secrets as _secrets
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    token = _secrets.token_urlsafe(24)
+    expires_at = (_dt.now(_tz.utc) + _td(days=14)).isoformat()
+
+    supabase.table("project_shares").insert({
+        "token": token, "project_id": project_id,
+        "user_id": user_id, "expires_at": expires_at,
+    }).execute()
+
+    frontend_url = os.environ.get("FRONTEND_URL", "https://eljefe-ai-frontend-681n.vercel.app")
+    return jsonify({"token": token, "url": f"{frontend_url}/share/{token}", "expires_at": expires_at})
+
+
+@app.route("/api/share/<token>", methods=["GET"])
+def get_share(token):
+    from datetime import datetime as _dt, timezone as _tz
+    share = supabase.table("project_shares").select("*").eq("token", token).single().execute()
+    if not share.data:
+        return jsonify({"error": "Not found"}), 404
+
+    if _dt.fromisoformat(share.data["expires_at"].replace("Z", "+00:00")) < _dt.now(_tz.utc):
+        return jsonify({"error": "Link expired"}), 410
+
+    project_id = share.data["project_id"]
+    proj = supabase.table("projects").select("title, company_name, disclose_company").eq("id", project_id).single().execute()
+
+    candidates = supabase.table("candidates")\
+        .select("id, name, grade, assessment, pitch_bullets, skills")\
+        .eq("project_id", project_id)\
+        .in_("grade", ["A", "B"])\
+        .order("score", desc=True)\
+        .execute()
+
+    fit_label = {"A": "Strong fit", "B": "Good fit"}
+    cands_out = []
+    for c in (candidates.data or []):
+        cands_out.append({
+            "id": c["id"],
+            "name": c["name"],
+            "fit": fit_label.get(c["grade"], "Good fit"),
+            "assessment": c["assessment"],
+            "pitch_bullets": c.get("pitch_bullets") or [],
+            "skills": (c.get("skills") or [])[:6],
+        })
+
+    title = proj.data.get("title", "Role") if proj.data else "Role"
+    company = proj.data.get("company_name") if (proj.data and proj.data.get("disclose_company")) else None
+
+    return jsonify({
+        "title": title,
+        "company": company,
+        "expires_at": share.data["expires_at"],
+        "candidates": cands_out,
+    })
+
+
+@app.route("/api/share/<token>/comment", methods=["POST"])
+def post_share_comment(token):
+    from datetime import datetime as _dt, timezone as _tz
+    share = supabase.table("project_shares").select("expires_at").eq("token", token).single().execute()
+    if not share.data:
+        return jsonify({"error": "Not found"}), 404
+    if _dt.fromisoformat(share.data["expires_at"].replace("Z", "+00:00")) < _dt.now(_tz.utc):
+        return jsonify({"error": "Link expired"}), 410
+
+    data = request.get_json() or {}
+    candidate_id = data.get("candidate_id", "").strip()
+    commenter_name = data.get("commenter_name", "").strip()[:80]
+    body = data.get("body", "").strip()[:1000]
+    if not candidate_id or not commenter_name or not body:
+        return jsonify({"error": "Missing fields"}), 400
+
+    row = supabase.table("share_comments").insert({
+        "token": token, "candidate_id": candidate_id,
+        "commenter_name": commenter_name, "body": body,
+    }).execute()
+    return jsonify(row.data[0] if row.data else {"ok": True})
+
+
+@app.route("/api/projects/<project_id>/share-comments", methods=["GET"])
+def get_share_comments(project_id):
+    try:
+        user_id = get_user(request)
+    except ValueError:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    # Verify ownership
+    proj = supabase.table("projects").select("id").eq("id", project_id).eq("user_id", user_id).single().execute()
+    if not proj.data:
+        return jsonify({"error": "Not found"}), 404
+
+    # Get all tokens for this project
+    shares = supabase.table("project_shares").select("token").eq("project_id", project_id).execute()
+    tokens = [s["token"] for s in (shares.data or [])]
+    if not tokens:
+        return jsonify([])
+
+    comments = supabase.table("share_comments")\
+        .select("*")\
+        .in_("token", tokens)\
+        .order("created_at", desc=False)\
+        .execute()
+    return jsonify(comments.data or [])
 
 
 if __name__ == "__main__":
