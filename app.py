@@ -1746,7 +1746,7 @@ def get_share(token):
 def post_share_comment(token):
     from datetime import datetime as _dt, timezone as _tz
     try:
-        share = supabase.table("project_shares").select("expires_at").eq("token", token).single().execute()
+        share = supabase.table("project_shares").select("expires_at, user_id, project_id").eq("token", token).single().execute()
     except Exception:
         return jsonify({"error": "Not found"}), 404
     if not share.data:
@@ -1775,6 +1775,27 @@ def post_share_comment(token):
         "token": token, "candidate_id": candidate_id,
         "commenter_name": commenter_name, "body": body,
     }).execute()
+
+    # Log HM decision as a candidate event
+    if decision in DECISION_LABELS:
+        try:
+            cand = supabase.table("candidates").select("person_id").eq("id", candidate_id).single().execute()
+            person_id = cand.data.get("person_id") if cand.data else None
+            event_map = {
+                "interested":   ("hm_interested",  "positive"),
+                "need_more":    ("hm_need_more",   "neutral"),
+                "not_suitable": ("hm_rejected",    "negative"),
+            }
+            etype, outcome = event_map.get(decision, ("hm_decision", "neutral"))
+            log_event(
+                share.data["user_id"], etype,
+                person_id=person_id, candidate_id=candidate_id,
+                project_id=share.data.get("project_id"),
+                outcome=outcome, metadata={"decision": decision}
+            )
+        except Exception:
+            pass
+
     return jsonify(row.data[0] if row.data else {"ok": True})
 
 
