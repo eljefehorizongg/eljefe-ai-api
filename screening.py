@@ -80,6 +80,30 @@ def extract_contacts_and_strip_pii(raw_text: str) -> dict:
     }
 
 
+PROFILE_SYSTEM = """Extract a structured profile from this CV. Return ONLY valid JSON:
+{
+  "seniority_label": "one of: Analyst | Specialist | Manager | Senior Manager | Director | VP | C-Suite | Board",
+  "role_family": "one of: Finance | Technology | Operations | Sales | Marketing | HR | Legal | General Management | Other",
+  "years_experience": <integer — total professional years>,
+  "industries": ["<industry1>", "<industry2>"],
+  "location": "<City, Country or Region>",
+  "availability": "one of: immediate | 1 month | 2-3 months | 3+ months | unknown"
+}"""
+
+
+def extract_profile(cv_text: str) -> dict:
+    """Lightweight profile extraction — seniority, role family, experience, industries, location, availability."""
+    try:
+        response = client.messages.create(
+            model="claude-haiku-4-5",
+            max_tokens=250,
+            messages=[{"role": "user", "content": f"CV:\n{cv_text[:3000]}\n\n{PROFILE_SYSTEM}"}]
+        )
+        return parse_json(response.content[0].text)
+    except Exception:
+        return {}
+
+
 def extract_text_from_file(file_bytes: bytes, filename: str) -> str:
     ext = filename.lower().split(".")[-1]
     if ext == "pdf":

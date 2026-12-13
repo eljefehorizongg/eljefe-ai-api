@@ -5,7 +5,8 @@ from flask import Flask, request, jsonify
 from flask_cors import CORS
 from dotenv import load_dotenv
 from supabase import create_client, Client
-from screening import screen_cv, generate_pitch, extract_text_from_file, extract_contacts_and_strip_pii
+import threading
+from screening import screen_cv, generate_pitch, extract_text_from_file, extract_contacts_and_strip_pii, extract_profile
 
 load_dotenv()
 
@@ -65,6 +66,98 @@ def deduct_credit(user_id: str, action: str = "screen") -> bool:
         "type": "usage", "description": f"{action} credit deducted"
     }).execute()
     return True
+
+
+def log_event(user_id, event_type, person_id=None, candidate_id=None, project_id=None, outcome=None, notes=None, metadata=None):
+    """Write to candidate_events — never raises, never blocks the caller."""
+    try:
+        row = {"user_id": user_id, "event_type": event_type}
+        if person_id:   row["person_id"]   = person_id
+        if candidate_id: row["candidate_id"] = candidate_id
+        if project_id:  row["project_id"]  = project_id
+        if outcome:     row["outcome"]     = outcome
+        if notes:       row["notes"]       = notes
+        if metadata:    row["metadata"]    = metadata
+        supabase.table("candidate_events").insert(row).execute()
+    except Exception:
+        pass
+
+
+def _upsert_talent_pool(user_id, name, cv_text, skills, pii_result, linkedin_url, candidate_id, project_id):
+    """Background: extract profile, upsert talent_pool, link person_id to candidate, log event."""
+    try:
+        profile = extract_profile(cv_text)
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc).isoformat()
+        tp_row = {
+            "user_id": user_id, "name": name,
+            "cv_text": cv_text, "extracted_role": profile.get("seniority_label", ""),
+            "extracted_skills": skills,
+            "email": pii_result.get("email"), "phone": pii_result.get("phone"),
+            "linkedin_url": linkedin_url,
+            "seniority_label": profile.get("seniority_label"),
+            "role_family": profile.get("role_family"),
+            "years_experience": profile.get("years_experience"),
+            "industries": profile.get("industries", []),
+            "location": profile.get("location"),
+            "availability": profile.get("availability"),
+            "last_screened_at": now, "updated_at": now,
+        }
+        # Remove None values so we don't overwrite existing data with null
+        tp_row = {k: v for k, v in tp_row.items() if v is not None}
+        existing = supabase.table("talent_pool").select("id").eq("user_id", user_id).ilike("name", name).execute()
+        if existing.data:
+            person_id = existing.data[0]["id"]
+            supabase.table("talent_pool").update(tp_row).eq("id", person_id).execute()
+        else:
+            res = supabase.table("talent_pool").insert(tp_row).execute()
+            person_id = res.data[0]["id"]
+        supabase.table("candidates").update({"person_id": person_id}).eq("id", candidate_id).execute()
+        log_event(user_id, "screened", person_id=person_id, candidate_id=candidate_id, project_id=project_id)
+    except Exception:
+        pass
+
+
+def _score_pool_for_project(user_id, project_id, jd_text, hiring_manager_notes=""):
+    """Background: score all talent pool entries against a new project, insert A/B matches."""
+    try:
+        pool = supabase.table("talent_pool").select("id, name, cv_text")\
+            .eq("user_id", user_id).execute()
+        entries = [e for e in (pool.data or []) if e.get("cv_text") and len(e["cv_text"]) > 100]
+        if not entries:
+            return
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc).isoformat()
+        inserted = 0
+        for entry in entries[:100]:
+            try:
+                result = screen_cv(jd_text, entry["cv_text"], hiring_manager_notes=hiring_manager_notes)
+                if result.get("grade") not in ("A", "B"):
+                    continue
+                existing = supabase.table("candidates").select("id")\
+                    .eq("project_id", project_id).eq("person_id", entry["id"]).execute()
+                if existing.data:
+                    continue
+                row = {
+                    "project_id": project_id, "user_id": user_id,
+                    "name": result.get("name", entry["name"]),
+                    "source": "pool_auto", "cv_text": entry["cv_text"],
+                    "score": result.get("score"), "grade": result.get("grade"),
+                    "assessment": result.get("assessment"), "gap_note": result.get("gap_note"),
+                    "skills": result.get("skills", []),
+                    "person_id": entry["id"],
+                    "last_activity_at": now, "last_activity_label": "Auto-matched from your talent pool",
+                }
+                cand = supabase.table("candidates").insert(row).execute()
+                log_event(user_id, "pool_auto_matched", person_id=entry["id"], candidate_id=cand.data[0]["id"], project_id=project_id)
+                inserted += 1
+            except Exception:
+                continue
+        if inserted > 0:
+            proj = supabase.table("projects").select("candidate_count").eq("id", project_id).single().execute()
+            supabase.table("projects").update({"candidate_count": (proj.data.get("candidate_count") or 0) + inserted}).eq("id", project_id).execute()
+    except Exception:
+        pass
 
 
 # --- Projects ---
@@ -497,6 +590,13 @@ def create_project():
     if "disclose_company" in data:
         row["disclose_company"] = bool(data["disclose_company"])
     res = supabase.table("projects").insert(row).execute()
+    jd_text = data.get("jd_text", "")
+    if jd_text and len(jd_text) > 100:
+        threading.Thread(
+            target=_score_pool_for_project,
+            args=(user_id, res.data[0]["id"], jd_text, data.get("hiring_manager_notes", "")),
+            daemon=True,
+        ).start()
     return jsonify(res.data[0]), 201
 
 
@@ -862,6 +962,14 @@ def screen_candidate():
 
     proj = supabase.table("projects").select("candidate_count").eq("id", project_id).single().execute()
     supabase.table("projects").update({"candidate_count": (proj.data.get("candidate_count") or 0) + 1}).eq("id", project_id).execute()
+
+    # Background: extract profile, upsert talent_pool, link person_id, log event
+    threading.Thread(
+        target=_upsert_talent_pool,
+        args=(user_id, result.get("name", "Unknown"), cv_text, result.get("skills", []),
+              pii_result, linkedin_url, candidate.data[0]["id"], project_id),
+        daemon=True,
+    ).start()
 
     return jsonify(candidate.data[0]), 201
 
