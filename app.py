@@ -158,8 +158,11 @@ def get_project_suggestions(project_id):
 @app.route("/api/projects/<project_id>/rescreen/<candidate_id>", methods=["POST"])
 def rescreen_suggestion(project_id, candidate_id):
     user_id = get_user(request)
-    src = supabase.table("candidates").select("name, assessment, gap_note, skills")\
-        .eq("id", candidate_id).eq("user_id", user_id).single().execute()
+    try:
+        src = supabase.table("candidates").select("name, assessment, gap_note, skills, cv_text")\
+            .eq("id", candidate_id).eq("user_id", user_id).single().execute()
+    except Exception:
+        return jsonify({"error": "Not found"}), 404
     if not src.data:
         return jsonify({"error": "Not found"}), 404
 
@@ -170,10 +173,13 @@ def rescreen_suggestion(project_id, candidate_id):
         .eq("id", project_id).eq("user_id", user_id).single().execute()
 
     c = src.data
-    mini_cv = f"Name: {c['name']}\n"
-    if c.get("assessment"): mini_cv += f"Profile: {c['assessment']}\n"
-    if c.get("skills"):     mini_cv += f"Skills: {', '.join(c['skills'])}\n"
-    if c.get("gap_note"):   mini_cv += f"Note: {c['gap_note']}\n"
+    if c.get("cv_text") and len(c["cv_text"]) > 200:
+        mini_cv = c["cv_text"]
+    else:
+        mini_cv = f"Name: {c['name']}\n"
+        if c.get("assessment"): mini_cv += f"Profile: {c['assessment']}\n"
+        if c.get("skills"):     mini_cv += f"Skills: {', '.join(c['skills'])}\n"
+        if c.get("gap_note"):   mini_cv += f"Note: {c['gap_note']}\n"
 
     from screening import screen_cv
     result = screen_cv(project.data["jd_text"], mini_cv)
@@ -968,16 +974,26 @@ def format_cv(candidate_id):
     data = request.json or {}
     mode = data.get("mode", "sellin")  # sellin = anonymised sell-in; full = named
 
-    candidate = supabase.table("candidates")\
-        .select("cv_text, name, projects(jd_text)")\
-        .eq("id", candidate_id).eq("user_id", user_id)\
-        .single().execute()
+    try:
+        candidate = supabase.table("candidates")\
+            .select("cv_text, name, assessment, gap_note, skills, projects(jd_text)")\
+            .eq("id", candidate_id).eq("user_id", user_id)\
+            .single().execute()
+    except Exception:
+        return jsonify({"error": "Candidate not found."}), 404
     c = candidate.data
     cv_text = (c.get("cv_text") or "").strip()
     jd_text = ((c.get("projects") or {}).get("jd_text") or "").strip()
 
-    if len(cv_text) < 100:
-        return jsonify({"error": "No CV text found — please upload their CV first."}), 404
+    # Fall back to synthesising from stored fields if no raw CV text
+    if len(cv_text) < 50:
+        parts = [f"Name: {c.get('name', 'Unknown')}"]
+        if c.get("assessment"): parts.append(f"Profile summary: {c['assessment']}")
+        if c.get("skills"):     parts.append(f"Skills: {', '.join(c['skills'])}")
+        if c.get("gap_note"):   parts.append(f"Notes: {c['gap_note']}")
+        cv_text = "\n".join(parts)
+        if len(cv_text) < 50:
+            return jsonify({"error": "Not enough candidate data to generate a CV. Please upload their CV file first."}), 404
 
     # Fetch user's template (prefer mode-matched, fall back to either)
     template_text = None
@@ -1061,7 +1077,7 @@ def format_cv(candidate_id):
         import anthropic as _anthropic, json as _json, re as _re
         _client = _anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
         response = _client.messages.create(
-            model="claude-opus-4-5",
+            model="claude-opus-4-7",
             max_tokens=6000,
             system=system,
             messages=[{"role": "user", "content": (
