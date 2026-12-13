@@ -1588,7 +1588,7 @@ def get_share(token):
     proj = supabase.table("projects").select("title, company_name, disclose_company").eq("id", project_id).single().execute()
 
     candidates = supabase.table("candidates")\
-        .select("id, name, grade, assessment, pitch_bullets, skills, source, gap_note, cv_text")\
+        .select("id, name, grade, assessment, pitch_bullets, skills, source, gap_note, cv_text, notes")\
         .eq("project_id", project_id)\
         .in_("grade", ["A", "B"])\
         .order("score", desc=True)\
@@ -1607,6 +1607,7 @@ def get_share(token):
             "skills": (c.get("skills") or [])[:8],
             "source": c.get("source") or "",
             "cv_text": c.get("cv_text") or "",
+            "notes": c.get("notes") or "",
         })
 
     title = proj.data.get("title", "Role") if proj.data else "Role"
@@ -1634,9 +1635,19 @@ def post_share_comment(token):
 
     data = request.get_json() or {}
     candidate_id = data.get("candidate_id", "").strip()
-    commenter_name = data.get("commenter_name", "").strip()[:80]
+    commenter_name = (data.get("commenter_name", "") or "Hiring Manager").strip()[:80]
     body = data.get("body", "").strip()[:1000]
-    if not candidate_id or not commenter_name or not body:
+    decision = data.get("decision", "").strip()[:20]
+
+    DECISION_LABELS = {
+        "interested": "🟢 Interested — please arrange an interview.",
+        "need_more": "💬 Need more information — please provide further details.",
+        "not_suitable": "❌ Not suitable for this role at this time.",
+    }
+    if decision and not body:
+        body = DECISION_LABELS.get(decision, f"Decision: {decision}")
+
+    if not candidate_id or not body:
         return jsonify({"error": "Missing fields"}), 400
 
     row = supabase.table("share_comments").insert({
