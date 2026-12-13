@@ -1036,6 +1036,7 @@ def format_cv(candidate_id):
         "• NEVER claim language fluency beyond what the CV states (fluent ≠ native).\n"
         "• competencies: 5–10 short skill areas, most relevant first; deduplicate.\n"
         "• Omit sections with no content (empty list).\n"
+        "• availability: set ONLY if the CV explicitly states a notice period or start date (e.g. '1 month notice', 'immediately available'). Otherwise MUST be empty string \"\". Never copy location into this field.\n"
     )
 
     if anonymise:
