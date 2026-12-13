@@ -1587,7 +1587,7 @@ def get_share(token):
     proj = supabase.table("projects").select("title, company_name, disclose_company").eq("id", project_id).single().execute()
 
     candidates = supabase.table("candidates")\
-        .select("id, name, grade, assessment, pitch_bullets, skills")\
+        .select("id, name, grade, assessment, pitch_bullets, skills, source, gap_note")\
         .eq("project_id", project_id)\
         .in_("grade", ["A", "B"])\
         .order("score", desc=True)\
@@ -1601,8 +1601,10 @@ def get_share(token):
             "name": c["name"],
             "fit": fit_label.get(c["grade"], "Good fit"),
             "assessment": c["assessment"],
+            "gap_note": c.get("gap_note") or "",
             "pitch_bullets": c.get("pitch_bullets") or [],
-            "skills": (c.get("skills") or [])[:6],
+            "skills": (c.get("skills") or [])[:8],
+            "source": c.get("source") or "",
         })
 
     title = proj.data.get("title", "Role") if proj.data else "Role"
