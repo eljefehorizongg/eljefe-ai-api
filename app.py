@@ -1592,12 +1592,20 @@ def get_share(token):
     project_id = share.data["project_id"]
     proj = supabase.table("projects").select("title, company_name, disclose_company").eq("id", project_id).single().execute()
 
-    candidates = supabase.table("candidates")\
-        .select("id, name, grade, assessment, pitch_bullets, skills, source, gap_note, cv_text, notes")\
-        .eq("project_id", project_id)\
-        .in_("grade", ["A", "B"])\
-        .order("score", desc=True)\
-        .execute()
+    try:
+        candidates = supabase.table("candidates")\
+            .select("id, name, grade, assessment, pitch_bullets, skills, source, gap_note, cv_text, notes")\
+            .eq("project_id", project_id)\
+            .in_("grade", ["A", "B"])\
+            .order("score", desc=True)\
+            .execute()
+    except Exception:
+        candidates = supabase.table("candidates")\
+            .select("id, name, grade, assessment, pitch_bullets, skills, source, gap_note, cv_text")\
+            .eq("project_id", project_id)\
+            .in_("grade", ["A", "B"])\
+            .order("score", desc=True)\
+            .execute()
 
     fit_label = {"A": "Strong fit", "B": "Good fit"}
     cands_out = []
