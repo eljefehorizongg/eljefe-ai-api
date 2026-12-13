@@ -169,8 +169,13 @@ def rescreen_suggestion(project_id, candidate_id):
     if not deduct_credit(user_id, "screen"):
         return jsonify({"error": "Insufficient credits"}), 402
 
-    project = supabase.table("projects").select("jd_text")\
-        .eq("id", project_id).eq("user_id", user_id).single().execute()
+    try:
+        project = supabase.table("projects").select("jd_text")\
+            .eq("id", project_id).eq("user_id", user_id).single().execute()
+    except Exception:
+        return jsonify({"error": "Project not found"}), 404
+    if not project.data or not project.data.get("jd_text"):
+        return jsonify({"error": "Project not found"}), 404
 
     c = src.data
     if c.get("cv_text") and len(c["cv_text"]) > 200:
