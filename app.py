@@ -30,8 +30,26 @@ def refresh_supabase():
 
 CREDIT_COSTS = {"screen": 1, "screen_page": 5, "market_map": 2, "hiring_manager": 1, "share": 5}
 
-# ── Market Map in-memory job store ─────────────────────────────────────────
-_mm_jobs = {}  # job_id -> {status, log, results, cv_text, candidate_name, error}
+# ── Market Map job store (in-memory + Supabase-backed for restart resilience) ──
+_mm_jobs = {}  # job_id -> {status, log, results, error}  (fast-path cache)
+
+def _mm_persist(job_id: str) -> None:
+    """Write current in-memory job state to Supabase market_map_jobs table."""
+    from datetime import datetime, timezone
+    job = _mm_jobs.get(job_id)
+    if not job:
+        return
+    try:
+        supabase.table("market_map_jobs").upsert({
+            "id": job_id,
+            "status": job.get("status", "running"),
+            "log": job.get("log", []),
+            "results": job.get("results"),
+            "error": job.get("error"),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }).execute()
+    except Exception:
+        pass  # in-memory is authoritative while process is alive
 
 _RECRUITER_PHRASES = [
     "our client", "confidential client", "leading recruitment", "talent acquisition partner",
@@ -153,8 +171,14 @@ def _persist_market_map(job_id: str, results: list, candidate_name: str,
 
 def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
                     linkedin_url: str = "", user_id: str = "", candidate_id: str = ""):
+    _persist_steps = [0]  # track log lines since last persist
+
     def log(msg):
         _mm_jobs[job_id]["log"].append(msg)
+        _persist_steps[0] += 1
+        if _persist_steps[0] >= 3:  # persist every 3 log lines
+            _persist_steps[0] = 0
+            _mm_persist(job_id)
 
     try:
         import anthropic as _ant
@@ -180,7 +204,7 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
 
         log("Analysing candidate profile…")
         extract_resp = client.messages.create(
-            model="claude-haiku-4-5",
+            model="claude-haiku-5-5",
             max_tokens=300,
             system="Extract job search terms from a CV. Respond ONLY as valid JSON.",
             messages=[{"role": "user", "content":
@@ -229,6 +253,7 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
         if not filtered:
             _mm_jobs[job_id].update({"status": "done", "results": []})
             log("No direct employer postings found.")
+            _mm_persist(job_id)
             _persist_market_map(job_id, [], candidate_name, candidate_id, user_id)
             return
 
@@ -271,11 +296,13 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
         final = results[:10]
         _mm_jobs[job_id].update({"status": "done", "results": final})
         log(f"Done — {len(final)} roles ranked.")
+        _mm_persist(job_id)  # ensure final state is in Supabase before notification
         _persist_market_map(job_id, final, candidate_name, candidate_id, user_id)
 
     except Exception as e:
         _mm_jobs[job_id]["log"].append(f"Error: {e}")
         _mm_jobs[job_id].update({"status": "error", "error": str(e)})
+        _mm_persist(job_id)
 
 # ───────────────────────────────────────────────────────────────────────────
 
@@ -2403,11 +2430,25 @@ def start_market_map(candidate_id):
 
     supabase.table("profiles").update({"credits": current - cost}).eq("id", user_id).execute()
 
+    from datetime import datetime, timezone
     job_id = str(uuid.uuid4())
     _mm_jobs[job_id] = {
         "status": "running", "log": [], "results": [],
-        "cv_text": cv_text, "candidate_name": cand.data.get("name", ""),
     }
+    # Persist the initial running state to Supabase immediately
+    try:
+        supabase.table("market_map_jobs").insert({
+            "id": job_id,
+            "user_id": user_id,
+            "candidate_id": candidate_id,
+            "status": "running",
+            "log": [],
+            "results": None,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }).execute()
+    except Exception:
+        pass  # table may not exist yet; in-memory fallback
     threading.Thread(
         target=_run_market_map,
         args=(job_id, cv_text, cand.data.get("name", ""), linkedin_url, user_id, candidate_id),
@@ -2418,11 +2459,25 @@ def start_market_map(candidate_id):
 
 @app.route("/api/market-map/<job_id>", methods=["GET"])
 def poll_market_map(job_id):
+    # Fast path: check in-memory store first
     job = _mm_jobs.get(job_id)
-    if not job:
-        return jsonify({"error": "Job not found"}), 404
-    return jsonify({"status": job["status"], "log": job["log"],
-                    "results": job.get("results", []), "error": job.get("error")})
+    if job:
+        return jsonify({"status": job["status"], "log": job["log"],
+                        "results": job.get("results", []), "error": job.get("error")})
+    # Fallback: query Supabase (survives Railway restarts)
+    try:
+        row = supabase.table("market_map_jobs").select("status,log,results,error")\
+            .eq("id", job_id).single().execute()
+        if row.data:
+            return jsonify({
+                "status": row.data.get("status", "error"),
+                "log": row.data.get("log") or [],
+                "results": row.data.get("results") or [],
+                "error": row.data.get("error"),
+            })
+    except Exception:
+        pass
+    return jsonify({"error": "Job not found"}), 404
 
 
 @app.route("/api/candidates/<candidate_id>/market-map/share", methods=["POST"])
