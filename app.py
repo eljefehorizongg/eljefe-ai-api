@@ -2244,9 +2244,9 @@ def start_market_map(candidate_id):
     except ValueError:
         return jsonify({"error": "Unauthorized"}), 401
 
-    credits_row = supabase.table("credits").select("credits").eq("user_id", user_id).single().execute()
-    current = credits_row.data["credits"] if credits_row.data else 0
     cost = CREDIT_COSTS["market_map"]
+    profile = supabase.table("profiles").select("credits").eq("id", user_id).single().execute()
+    current = profile.data["credits"] if profile.data else 0
     if current < cost:
         return jsonify({"error": "Insufficient credits"}), 402
 
@@ -2258,7 +2258,7 @@ def start_market_map(candidate_id):
     if not cv_text:
         return jsonify({"error": "No CV text available for this candidate"}), 400
 
-    supabase.table("credits").update({"credits": current - cost}).eq("user_id", user_id).execute()
+    supabase.table("profiles").update({"credits": current - cost}).eq("id", user_id).execute()
 
     job_id = str(uuid.uuid4())
     _mm_jobs[job_id] = {
