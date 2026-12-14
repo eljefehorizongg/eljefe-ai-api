@@ -771,7 +771,17 @@ def get_project(project_id):
     user_id = get_user(request)
     project = supabase.table("projects").select("*").eq("id", project_id).eq("user_id", user_id).single().execute()
     candidates = supabase.table("candidates").select("*").eq("project_id", project_id).order("score", desc=True).execute()
-    return jsonify({"project": project.data, "candidates": candidates.data})
+    # Deduplicate by person_id — keep highest-scored entry per person
+    seen_persons = set()
+    deduped = []
+    for c in (candidates.data or []):
+        pid = c.get("person_id")
+        if pid:
+            if pid in seen_persons:
+                continue
+            seen_persons.add(pid)
+        deduped.append(c)
+    return jsonify({"project": project.data, "candidates": deduped})
 
 
 @app.route("/api/projects/<project_id>/similar-candidates", methods=["GET"])
@@ -1124,10 +1134,26 @@ def screen_candidate():
     }
     if linkedin_url:
         row["linkedin_url"] = linkedin_url
-    candidate = supabase.table("candidates").insert(row).execute()
 
-    proj = supabase.table("projects").select("candidate_count").eq("id", project_id).single().execute()
-    supabase.table("projects").update({"candidate_count": (proj.data.get("candidate_count") or 0) + 1}).eq("id", project_id).execute()
+    # Dedup by name — update existing record if same person already screened for this project
+    norm_name = result.get("name", "").strip().lower()
+    existing_by_name = None
+    if norm_name:
+        name_check = supabase.table("candidates").select("id").eq("project_id", project_id)\
+            .ilike("name", norm_name).limit(1).execute()
+        if name_check.data:
+            existing_by_name = name_check.data[0]["id"]
+
+    if existing_by_name:
+        candidate = supabase.table("candidates").update(row).eq("id", existing_by_name).execute()
+        is_new = False
+    else:
+        candidate = supabase.table("candidates").insert(row).execute()
+        is_new = True
+
+    if is_new:
+        proj = supabase.table("projects").select("candidate_count").eq("id", project_id).single().execute()
+        supabase.table("projects").update({"candidate_count": (proj.data.get("candidate_count") or 0) + 1}).eq("id", project_id).execute()
 
     # Background: extract profile, upsert talent_pool, link person_id, log event
     threading.Thread(
