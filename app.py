@@ -2250,13 +2250,25 @@ def start_market_map(candidate_id):
     if current < cost:
         return jsonify({"error": "Insufficient credits"}), 402
 
-    cand = supabase.table("candidates").select("name, cv_text").eq("id", candidate_id).single().execute()
+    cand = supabase.table("candidates").select("name, cv_text, assessment, gap_note, skills, source, linkedin_url").eq("id", candidate_id).single().execute()
     if not cand.data:
         return jsonify({"error": "Candidate not found"}), 404
 
     cv_text = (cand.data.get("cv_text") or "").strip()
     if not cv_text:
-        return jsonify({"error": "No CV text available for this candidate"}), 400
+        # Build a minimal profile from stored fields when no CV is uploaded
+        name = cand.data.get("name", "")
+        parts = [f"Name: {name}"] if name else []
+        if cand.data.get("assessment"):
+            parts.append(f"Profile: {cand.data['assessment']}")
+        if cand.data.get("gap_note"):
+            parts.append(f"Notes: {cand.data['gap_note']}")
+        skills = cand.data.get("skills") or []
+        if isinstance(skills, list) and skills:
+            parts.append(f"Skills: {', '.join(skills)}")
+        cv_text = "\n".join(parts)
+        if not cv_text:
+            return jsonify({"error": "No profile data available for this candidate"}), 400
 
     supabase.table("profiles").update({"credits": current - cost}).eq("id", user_id).execute()
 
