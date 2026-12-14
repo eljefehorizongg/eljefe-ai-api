@@ -552,13 +552,25 @@ def draft_email(candidate_id):
     if c.get("assessment"): candidate_ctx += f"Profile: {c['assessment']}\n"
     if c.get("skills"):     candidate_ctx += f"Skills: {', '.join(c['skills'])}\n"
     company_instruction = (f"The role is at {company_name}. Mention the company name naturally." if (disclose and company_name) else "Do NOT name the hiring company.")
+    # Fetch recruiter's email template if saved
+    try:
+        tmpl_res = supabase.table("user_templates").select("content")\
+            .eq("user_id", user_id).eq("template_type", "email_outreach").single().execute()
+        email_template = (tmpl_res.data or {}).get("content", "") if tmpl_res.data else ""
+    except Exception:
+        email_template = ""
+    template_instruction = (
+        f"\n\nMATCH THIS TEMPLATE STYLE EXACTLY (structure, tone, length, sign-off):\n{email_template[:1000]}"
+        if email_template else ""
+    )
     from screening import client as ai_client, parse_json as _parse_json
     resp = ai_client.messages.create(
         model="claude-haiku-4-5", max_tokens=500,
         system=f"You are {signoff}, a specialist recruiter. Return ONLY valid JSON with keys subject and body.",
         messages=[{"role": "user", "content": (
             f"Write a professional outreach email to {first} about a {role_title} role. "
-            f"Subject: concise, under 10 words. Body: 3 short paragraphs, professional yet warm, British English. {company_instruction}\n\n"
+            f"Subject: concise, under 10 words. Body: 3 short paragraphs, professional yet warm, British English. {company_instruction}"
+            f"{template_instruction}\n\n"
             f"=== CANDIDATE ===\n{candidate_ctx}\n=== ROLE ===\nTitle: {role_title}\nJD:\n{jd}"
         )}],
     )
