@@ -321,6 +321,93 @@ def get_stats():
     return jsonify({"top_candidate": None})
 
 
+@app.route("/api/who-to-call", methods=["GET"])
+def who_to_call():
+    user_id = get_user(request)
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    sixty_days_ago  = (now - timedelta(days=60)).isoformat()
+    ninety_days_ago = (now - timedelta(days=90)).isoformat()
+    result = {"re_engage": [], "follow_up": [], "check_in": []}
+
+    # --- Re-engage: A/B, never contacted, screened 60+ days ago ---
+    re_raw = supabase.table("candidates")\
+        .select("id, name, score, grade, project_id, created_at, projects(title)")\
+        .eq("user_id", user_id).in_("grade", ["A", "B"])\
+        .is_("contacted_at", "null").lt("created_at", sixty_days_ago)\
+        .order("score", desc=True).limit(15).execute()
+    seen = set()
+    for c in (re_raw.data or []):
+        if len(result["re_engage"]) >= 4: break
+        key = c["name"].lower().strip()
+        if key in seen: continue
+        seen.add(key)
+        days = (now - datetime.fromisoformat(c["created_at"].replace("Z", "+00:00"))).days
+        result["re_engage"].append({
+            "candidate_id": c["id"], "name": c["name"],
+            "score": c.get("score"), "grade": c.get("grade"),
+            "project_id": c["project_id"],
+            "project_title": (c.get("projects") or {}).get("title", ""),
+            "reason": f"Screened {days} days ago — never contacted",
+            "days": days,
+        })
+
+    # --- Follow up: HM said Interested, no outreach after ---
+    hm_events = supabase.table("candidate_events")\
+        .select("candidate_id, project_id, created_at")\
+        .eq("user_id", user_id).eq("event_type", "hm_interested")\
+        .order("created_at", desc=True).limit(20).execute()
+    cids = list({e["candidate_id"] for e in (hm_events.data or []) if e.get("candidate_id")})
+    if cids:
+        fu_cands = supabase.table("candidates")\
+            .select("id, name, score, grade, project_id, contacted_at, projects(title)")\
+            .in_("id", cids[:20]).execute()
+        cand_map = {c["id"]: c for c in (fu_cands.data or [])}
+        seen_fu = set()
+        for ev in (hm_events.data or []):
+            if len(result["follow_up"]) >= 4: break
+            cid = ev.get("candidate_id")
+            cand = cand_map.get(cid)
+            if not cand or cand["name"].lower() in seen_fu: continue
+            seen_fu.add(cand["name"].lower())
+            ev_at = datetime.fromisoformat(ev["created_at"].replace("Z", "+00:00"))
+            ca = cand.get("contacted_at")
+            if ca and datetime.fromisoformat(ca.replace("Z", "+00:00")) > ev_at: continue
+            days = (now - ev_at).days
+            result["follow_up"].append({
+                "candidate_id": cid, "name": cand["name"],
+                "score": cand.get("score"), "grade": cand.get("grade"),
+                "project_id": cand["project_id"],
+                "project_title": (cand.get("projects") or {}).get("title", ""),
+                "reason": f"HM said Interested {days} days ago — no follow-up",
+                "days": days,
+            })
+
+    # --- Check in: placed 90+ days ago ---
+    placed = supabase.table("candidates")\
+        .select("id, name, score, grade, project_id, contacted_at, projects(title)")\
+        .eq("user_id", user_id).eq("contacted_type", "placed")\
+        .lt("contacted_at", ninety_days_ago)\
+        .order("contacted_at", desc=True).limit(10).execute()
+    seen_ci = set()
+    for c in (placed.data or []):
+        if len(result["check_in"]) >= 3: break
+        key = c["name"].lower().strip()
+        if key in seen_ci: continue
+        seen_ci.add(key)
+        days = (now - datetime.fromisoformat(c["contacted_at"].replace("Z", "+00:00"))).days
+        result["check_in"].append({
+            "candidate_id": c["id"], "name": c["name"],
+            "score": c.get("score"), "grade": c.get("grade"),
+            "project_id": c["project_id"],
+            "project_title": (c.get("projects") or {}).get("title", ""),
+            "reason": f"Placed {days} days ago — worth a check-in",
+            "days": days,
+        })
+
+    return jsonify(result)
+
+
 @app.route("/api/candidates/<candidate_id>/inmail", methods=["POST"])
 def draft_inmail(candidate_id):
     user_id = get_user(request)
@@ -440,6 +527,73 @@ def draft_whatsapp(candidate_id):
             f"quick chat. Casual tone, British English, no subject line, no sign-off needed. {company_instruction}\n\n"
             f"=== CANDIDATE ===\n{candidate_ctx}\n"
             f"=== ROLE ===\nTitle: {role_title}\nJob description:\n{jd}"
+        )}],
+    )
+    return jsonify({"message": resp.content[0].text.strip()})
+
+
+@app.route("/api/candidates/<candidate_id>/email", methods=["POST"])
+def draft_email(candidate_id):
+    user_id = get_user(request)
+    candidate = supabase.table("candidates").select("*, projects(title, jd_text, company_name, disclose_company)")\
+        .eq("id", candidate_id).eq("user_id", user_id).single().execute()
+    if not candidate.data:
+        return jsonify({"error": "Not found"}), 404
+    signoff = os.environ.get("CONSULTANT_NAME", "Jeffrey")
+    c = candidate.data
+    project = c.get("projects") or {}
+    role_title = project.get("title", "")
+    jd = (project.get("jd_text") or "")[:1500]
+    company_name = project.get("company_name") or ""
+    disclose = bool(project.get("disclose_company"))
+    name = c.get("name", "there")
+    first = name.split()[0] if name else "there"
+    candidate_ctx = f"Name: {name}\n"
+    if c.get("assessment"): candidate_ctx += f"Profile: {c['assessment']}\n"
+    if c.get("skills"):     candidate_ctx += f"Skills: {', '.join(c['skills'])}\n"
+    company_instruction = (f"The role is at {company_name}. Mention the company name naturally." if (disclose and company_name) else "Do NOT name the hiring company.")
+    from screening import client as ai_client, parse_json as _parse_json
+    resp = ai_client.messages.create(
+        model="claude-haiku-4-5", max_tokens=500,
+        system=f"You are {signoff}, a specialist recruiter. Return ONLY valid JSON with keys subject and body.",
+        messages=[{"role": "user", "content": (
+            f"Write a professional outreach email to {first} about a {role_title} role. "
+            f"Subject: concise, under 10 words. Body: 3 short paragraphs, professional yet warm, British English. {company_instruction}\n\n"
+            f"=== CANDIDATE ===\n{candidate_ctx}\n=== ROLE ===\nTitle: {role_title}\nJD:\n{jd}"
+        )}],
+    )
+    result = _parse_json(resp.content[0].text)
+    if isinstance(result, dict) and "subject" in result:
+        return jsonify(result)
+    return jsonify({"subject": f"An opportunity: {role_title}", "body": resp.content[0].text.strip()})
+
+
+@app.route("/api/candidates/<candidate_id>/line", methods=["POST"])
+def draft_line(candidate_id):
+    user_id = get_user(request)
+    candidate = supabase.table("candidates").select("*, projects(title, jd_text, company_name, disclose_company)")\
+        .eq("id", candidate_id).eq("user_id", user_id).single().execute()
+    if not candidate.data:
+        return jsonify({"error": "Not found"}), 404
+    signoff = os.environ.get("CONSULTANT_NAME", "Jeffrey")
+    c = candidate.data
+    project = c.get("projects") or {}
+    role_title = project.get("title", "")
+    jd = (project.get("jd_text") or "")[:1000]
+    company_name = project.get("company_name") or ""
+    disclose = bool(project.get("disclose_company"))
+    name = c.get("name", "there")
+    first = name.split()[0] if name else "there"
+    candidate_ctx = f"Name: {name}\n"
+    if c.get("assessment"): candidate_ctx += f"Profile: {c['assessment']}\n"
+    company_instruction = (f"The role is at {company_name}." if (disclose and company_name) else "Do NOT name the hiring company.")
+    from screening import client as ai_client
+    resp = ai_client.messages.create(
+        model="claude-haiku-4-5", max_tokens=200,
+        system=f"You are {signoff}, a recruiter. Write a short friendly Line message (popular in Asia). 2-3 lines max. Casual, warm.",
+        messages=[{"role": "user", "content": (
+            f"Write a Line message to {first} about a {role_title} role. Greet by first name, mention their background, ask if open to chat. {company_instruction}\n\n"
+            f"=== CANDIDATE ===\n{candidate_ctx}\n=== ROLE ===\nTitle: {role_title}\nJD:\n{jd}"
         )}],
     )
     return jsonify({"message": resp.content[0].text.strip()})
