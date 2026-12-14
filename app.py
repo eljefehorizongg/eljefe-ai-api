@@ -231,68 +231,64 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
         seen_urls = set()
         import time as _time
 
-        def _add_result(r: dict, source: str) -> None:
-            url = r.get("href") or r.get("url", "")
+        def _add_job(title: str, url: str, snippet: str, source: str) -> None:
             if url and url not in seen_urls:
                 seen_urls.add(url)
-                raw_jobs.append({
-                    "title": r.get("title", ""),
-                    "url": url,
-                    "snippet": r.get("body") or r.get("description", ""),
-                    "source": source,
-                })
+                raw_jobs.append({"title": title, "url": url, "snippet": snippet, "source": source})
 
-        JOB_BOARD_DOMAINS = ["seek.com", "indeed.com", "glassdoor.com", "linkedin.com/jobs",
-                             "jora.com", "adzuna.com", "jobsearch.gov.au", "jobs.", "careers."]
+        def _seek_api(keywords: str, loc: str = "", n: int = 10) -> list:
+            """Query SEEK's search API directly — structured JSON, no DDG / no rate-limit risk."""
+            try:
+                import requests as _r2
+                resp = _r2.get(
+                    "https://www.seek.com.au/api/chalice-search/v4/search",
+                    params={"keywords": keywords, "where": loc or "All Australia",
+                            "pageSize": n, "sortMode": "ListedDate"},
+                    headers={
+                        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                        "Accept": "application/json, text/plain, */*",
+                        "Referer": "https://www.seek.com.au/",
+                    },
+                    timeout=10,
+                )
+                if resp.status_code != 200:
+                    return []
+                items = resp.json().get("data") or []
+                return [{"title": i.get("title", ""),
+                         "url": f"https://www.seek.com.au/job/{i.get('id','')}",
+                         "snippet": i.get("teaser", "")[:300],
+                         "source": "seek"} for i in items if i.get("id")]
+            except Exception as ex:
+                log(f"SEEK API error: {ex}")
+                return []
 
+        # Pass 1 & 2: Title searches on SEEK (direct API)
+        for title in titles[:2]:
+            for j in _seek_api(f"{title}", location, 8):
+                _add_job(j["title"], j["url"], j["snippet"], j["source"])
+            _time.sleep(0.3)
+
+        # Pass 3: Skills-based SEEK search
+        if skills:
+            skill_kw = " ".join(skills[:2])
+            for j in _seek_api(f"{titles[0]} {skill_kw}", location, 8):
+                _add_job(j["title"], j["url"], j["snippet"], j["source"])
+            _time.sleep(0.3)
+
+        # Pass 4: DDG fallback for non-SEEK boards (Indeed, Jora, etc.)
         try:
             from duckduckgo_search import DDGS
+            JOB_BOARD_DOMAINS = ["indeed.com", "jora.com", "adzuna.com", "glassdoor.com", "careers."]
             with DDGS() as ddgs:
-                # Search 1: Title on SEEK
-                for title in titles[:2]:
-                    try:
-                        q = f'{title} {location} site:seek.com.au'
-                        for r in ddgs.text(q, max_results=6):
-                            _add_result(r, "seek")
-                        _time.sleep(0.6)
-                    except Exception as ex:
-                        log(f"SEEK search failed: {ex}")
-
-                # Search 2: Title on Indeed
-                for title in titles[:1]:
-                    try:
-                        q = f'{title} {location} site:indeed.com'
-                        for r in ddgs.text(q, max_results=5):
-                            _add_result(r, "indeed")
-                        _time.sleep(0.6)
-                    except Exception as ex:
-                        log(f"Indeed search failed: {ex}")
-
-                # Search 3: Skills-based search on SEEK
-                if skills:
-                    try:
-                        skill_q = " ".join(f'"{s}"' for s in skills[:2])
-                        q = f'{skill_q} {location} site:seek.com.au'
-                        for r in ddgs.text(q, max_results=6):
-                            _add_result(r, "seek")
-                        _time.sleep(0.6)
-                    except Exception as ex:
-                        log(f"Skills SEEK search failed: {ex}")
-
-                # Search 4: Broad search across all job boards by title + skills
-                try:
-                    skill_hint = skills[0] if skills else ""
-                    q = f'{titles[0]} {skill_hint} {location} jobs -agency -recruitment -staffing'
-                    for r in ddgs.text(q, max_results=8):
-                        url = r.get("href") or r.get("url", "")
-                        if url and any(x in url for x in JOB_BOARD_DOMAINS):
-                            _add_result(r, "web")
-                    _time.sleep(0.6)
-                except Exception as ex:
-                    log(f"Broad search failed: {ex}")
-
-        except ImportError:
-            log("Job search library not installed — skipping live search.")
+                skill_hint = skills[0] if skills else ""
+                q = f'{titles[0]} {skill_hint} {location} jobs site:indeed.com OR site:jora.com'
+                for r in ddgs.text(q, max_results=6):
+                    url = r.get("href") or r.get("url", "")
+                    if url and any(x in url for x in JOB_BOARD_DOMAINS):
+                        _add_job(r.get("title", ""), url,
+                                 r.get("body") or r.get("description", ""), "web")
+        except Exception as ex:
+            log(f"DDG fallback failed: {ex}")
 
         log(f"Found {len(raw_jobs)} raw listings from search.")
         filtered = [j for j in raw_jobs if not _is_recruiter_posting(j["title"], "", j["snippet"])]
@@ -1017,6 +1013,19 @@ def mark_candidate_sent(candidate_id):
     supabase.table("candidates").update(update)\
         .eq("id", candidate_id).eq("user_id", user_id).execute()
     return jsonify({"ok": True, "promoted": promote})
+
+
+@app.route("/api/candidates/<candidate_id>", methods=["GET"])
+def get_candidate(candidate_id):
+    user_id = get_user(request)
+    row = supabase.table("candidates").select(
+        "id,name,email,phone,linkedin_url,score,grade,cv_text,assessment,gap_note,"
+        "pipeline_stage,interview_feedback,notes,market_map_results,market_map_updated_at,"
+        "market_map_share_token,created_at,project_id"
+    ).eq("id", candidate_id).eq("user_id", user_id).single().execute()
+    if not row.data:
+        return jsonify({"error": "Not found"}), 404
+    return jsonify(row.data)
 
 
 @app.route("/api/candidates/<candidate_id>/feedback", methods=["PATCH"])
