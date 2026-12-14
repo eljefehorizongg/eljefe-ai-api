@@ -1968,27 +1968,121 @@ def post_share_comment(token):
         "commenter_name": commenter_name, "body": body,
     }).execute()
 
-    # Log HM decision as a candidate event
+    # Log HM decision as a candidate event + create notification + send email
     if decision in DECISION_LABELS:
         try:
-            cand = supabase.table("candidates").select("person_id").eq("id", candidate_id).single().execute()
+            cand = supabase.table("candidates").select("person_id, name").eq("id", candidate_id).single().execute()
             person_id = cand.data.get("person_id") if cand.data else None
+            cand_name = cand.data.get("name", "Candidate") if cand.data else "Candidate"
             event_map = {
                 "interested":   ("hm_interested",  "positive"),
                 "need_more":    ("hm_need_more",   "neutral"),
                 "not_suitable": ("hm_rejected",    "negative"),
             }
             etype, outcome = event_map.get(decision, ("hm_decision", "neutral"))
+            recruiter_id = share.data["user_id"]
+            project_id   = share.data.get("project_id")
             log_event(
-                share.data["user_id"], etype,
+                recruiter_id, etype,
                 person_id=person_id, candidate_id=candidate_id,
-                project_id=share.data.get("project_id"),
+                project_id=project_id,
                 outcome=outcome, metadata={"decision": decision}
             )
+
+            # Notification titles
+            notif_titles = {
+                "interested":   f"✅ {cand_name} is interested",
+                "need_more":    f"💬 {cand_name} needs more info",
+                "not_suitable": f"❌ {cand_name} is not suitable",
+            }
+            notif_title = notif_titles.get(decision, f"HM decision on {cand_name}")
+
+            # Fetch project title for context
+            proj_title = ""
+            try:
+                pr = supabase.table("projects").select("title").eq("id", project_id).single().execute()
+                proj_title = pr.data.get("title", "") if pr.data else ""
+            except Exception:
+                pass
+
+            # Insert in-app notification
+            supabase.table("notifications").insert({
+                "user_id": recruiter_id,
+                "type": etype,
+                "title": notif_title,
+                "body": f"{proj_title} · by {commenter_name}",
+                "candidate_id": candidate_id,
+                "project_id": project_id,
+            }).execute()
+
+            # Send Resend email to recruiter
+            resend_key = os.environ.get("RESEND_API_KEY", "")
+            if resend_key:
+                try:
+                    user_resp = supabase.auth.admin.get_user_by_id(recruiter_id)
+                    recruiter_email = user_resp.user.email if user_resp and user_resp.user else None
+                    if recruiter_email:
+                        emoji = {"interested": "✅", "need_more": "💬", "not_suitable": "❌"}.get(decision, "📋")
+                        decision_label = {"interested": "Interested — please arrange an interview",
+                                          "need_more": "Needs more information",
+                                          "not_suitable": "Not suitable for this role"}.get(decision, decision)
+                        app_url = "https://eljefe-ai-frontend-681n.vercel.app"
+                        project_url = f"{app_url}/project/{project_id}" if project_id else app_url
+                        html = f"""
+<div style="font-family:-apple-system,sans-serif;background:#0d0d0d;color:#e2e8f0;padding:32px;max-width:520px;margin:0 auto;border-radius:12px">
+  <div style="color:#81e4c4;font-size:12px;font-weight:700;letter-spacing:2px;text-transform:uppercase;margin-bottom:8px">El Jefe AI</div>
+  <h1 style="font-size:20px;font-weight:700;margin:0 0 16px">{emoji} Hiring Manager Decision</h1>
+  <div style="background:#111111;border:1px solid #1e293b;border-radius:10px;padding:16px 20px;margin-bottom:20px">
+    <p style="margin:0 0 6px;font-size:13px;color:#64748b;text-transform:uppercase;letter-spacing:1px;font-weight:600">Candidate</p>
+    <p style="margin:0;font-size:16px;font-weight:700;color:#f1f5f9">{cand_name}</p>
+    {f'<p style="margin:4px 0 0;font-size:13px;color:#475569">{proj_title}</p>' if proj_title else ''}
+  </div>
+  <div style="background:#111111;border:1px solid #1e293b;border-radius:10px;padding:16px 20px;margin-bottom:24px">
+    <p style="margin:0 0 6px;font-size:13px;color:#64748b;text-transform:uppercase;letter-spacing:1px;font-weight:600">Decision</p>
+    <p style="margin:0;font-size:15px;font-weight:600;color:#e2e8f0">{decision_label}</p>
+    {f'<p style="margin:8px 0 0;font-size:12px;color:#64748b">From: {commenter_name}</p>' if commenter_name and commenter_name != "Hiring Manager" else ''}
+  </div>
+  <a href="{project_url}" style="display:inline-block;background:#81e4c4;color:#0d0d0d;padding:12px 24px;border-radius:8px;font-weight:700;font-size:13px;text-decoration:none">Open in El Jefe →</a>
+</div>"""
+                        import requests as _req2
+                        _req2.post("https://api.resend.com/emails",
+                            headers={"Authorization": f"Bearer {resend_key}", "Content-Type": "application/json"},
+                            json={"from": "El Jefe AI <noreply@eljefe.ai>",
+                                  "to": [recruiter_email],
+                                  "subject": f"{emoji} {notif_title}",
+                                  "html": html},
+                            timeout=10,
+                        )
+                except Exception:
+                    pass
         except Exception:
             pass
 
     return jsonify(row.data[0] if row.data else {"ok": True})
+
+
+@app.route("/api/notifications", methods=["GET"])
+def get_notifications():
+    user_id = get_user(request)
+    rows = supabase.table("notifications")\
+        .select("*")\
+        .eq("user_id", user_id)\
+        .order("created_at", desc=True)\
+        .limit(50)\
+        .execute()
+    return jsonify(rows.data or [])
+
+
+@app.route("/api/notifications/mark-read", methods=["POST"])
+def mark_notifications_read():
+    user_id = get_user(request)
+    body = request.json or {}
+    ids = body.get("ids")  # list of ids, or omit to mark all read
+    q = supabase.table("notifications").update({"is_read": True}).eq("user_id", user_id)
+    if ids:
+        q = q.in_("id", ids)
+    q.execute()
+    return jsonify({"ok": True})
 
 
 @app.route("/api/projects/<project_id>/share-comments", methods=["GET"])
