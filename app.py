@@ -163,8 +163,8 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str, linkedin_url
         log(f"Done — {len(results[:10])} roles ranked.")
 
     except Exception as e:
-        _mm_jobs[job_id].update({"status": "error", "error": str(e)})
         _mm_jobs[job_id]["log"].append(f"Error: {e}")
+        _mm_jobs[job_id].update({"status": "error", "error": str(e)})
 
 # ───────────────────────────────────────────────────────────────────────────
 
