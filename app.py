@@ -294,12 +294,18 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
         except ImportError:
             log("Job search library not installed — skipping live search.")
 
+        log(f"Found {len(raw_jobs)} raw listings from search.")
         filtered = [j for j in raw_jobs if not _is_recruiter_posting(j["title"], "", j["snippet"])]
-        log(f"{len(filtered)} listings found. Reading job ads…")
+        log(f"{len(filtered)} after recruiter filter. Reading job ads…")
+
+        # If the recruiter filter removed everything, fall back to raw results so we always have something to score
+        if not filtered and raw_jobs:
+            log("All results flagged as agency — using raw results, Claude will filter.")
+            filtered = raw_jobs[:10]
 
         if not filtered:
             _mm_jobs[job_id].update({"status": "done", "results": []})
-            log("No direct employer postings found.")
+            log("No listings found — DuckDuckGo may be rate-limiting. Try again in a few minutes.")
             _mm_persist(job_id)
             _persist_market_map(job_id, [], candidate_name, candidate_id, user_id)
             return
@@ -364,7 +370,8 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
                       "cache_control": {"type": "ephemeral"}}],
             messages=[{"role": "user", "content":
                 f'Read each job description carefully and score how well this candidate fits (0-100). '
-                f'Extract the hiring company name and a clean role title from each JD.\n\n'
+                f'Extract the hiring company name and a clean role title from each JD. '
+                f'If a listing is clearly a recruitment agency posting (not a direct employer), set fit_score to 0.\n\n'
                 f'{jobs_text}\n\n'
                 f'Respond ONLY as JSON array: '
                 f'[{{"index":1,"company":"...","role":"...","fit_score":85,"reason":"one specific sentence on why they fit or gap"}}]'
@@ -391,7 +398,7 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
                 })
 
         results.sort(key=lambda x: x["fit_score"], reverse=True)
-        final = results[:10]
+        final = [r for r in results if r["fit_score"] > 0][:10]
         _mm_jobs[job_id].update({"status": "done", "results": final})
         log(f"Done — {len(final)} roles ranked.")
         _mm_persist(job_id)  # ensure final state is in Supabase before notification
