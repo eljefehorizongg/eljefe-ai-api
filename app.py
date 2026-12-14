@@ -205,20 +205,27 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
         log("Analysing candidate profile…")
         extract_resp = client.messages.create(
             model="claude-haiku-5-5",
-            max_tokens=300,
+            max_tokens=400,
             system="Extract job search terms from a CV. Respond ONLY as valid JSON.",
             messages=[{"role": "user", "content":
-                f'From this CV extract: 3 job title search variants (most specific first), primary city+country location, main industry.\n\nCV:\n{cv_text[:3000]}\n\nJSON: {{"titles":["..."],"location":"...","industry":"..."}}'
+                f'From this CV extract:\n'
+                f'- 3 job title variants to search (most specific first)\n'
+                f'- primary city + country location\n'
+                f'- main industry\n'
+                f'- 3 key technical skills or tools that would appear in job ads (e.g. "Salesforce", "Python", "Microsoft Intune")\n\n'
+                f'CV:\n{cv_text[:3000]}\n\n'
+                f'JSON: {{"titles":["..."],"location":"...","industry":"...","skills":["...","...","..."]}}'
             }],
         )
         try:
             search_data = json.loads(extract_resp.content[0].text)
         except Exception:
-            search_data = {"titles": [candidate_name], "location": "", "industry": ""}
+            search_data = {"titles": [candidate_name], "location": "", "industry": "", "skills": []}
 
         titles = (search_data.get("titles") or [candidate_name])[:3]
         location = search_data.get("location", "")
-        log(f"Searching for: {', '.join(titles)}")
+        skills = (search_data.get("skills") or [])[:3]
+        log(f"Searching for: {', '.join(titles)}" + (f" · Skills: {', '.join(skills)}" if skills else ""))
 
         raw_jobs = []
         seen_urls = set()
@@ -235,38 +242,52 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
                     "source": source,
                 })
 
+        JOB_BOARD_DOMAINS = ["seek.com", "indeed.com", "glassdoor.com", "linkedin.com/jobs",
+                             "jora.com", "adzuna.com", "jobsearch.gov.au", "jobs.", "careers."]
+
         try:
             from duckduckgo_search import DDGS
             with DDGS() as ddgs:
-                # Search 1: SEEK (AU/NZ — most reliable for direct employer postings)
+                # Search 1: Title on SEEK
                 for title in titles[:2]:
                     try:
                         q = f'{title} {location} site:seek.com.au'
                         for r in ddgs.text(q, max_results=6):
                             _add_result(r, "seek")
-                        _time.sleep(0.5)
+                        _time.sleep(0.6)
                     except Exception as ex:
                         log(f"SEEK search failed: {ex}")
 
-                # Search 2: Indeed
-                for title in titles[:2]:
+                # Search 2: Title on Indeed
+                for title in titles[:1]:
                     try:
                         q = f'{title} {location} site:indeed.com'
                         for r in ddgs.text(q, max_results=5):
                             _add_result(r, "indeed")
-                        _time.sleep(0.5)
+                        _time.sleep(0.6)
                     except Exception as ex:
                         log(f"Indeed search failed: {ex}")
 
-                # Search 3: Broad search — job boards without site restriction
+                # Search 3: Skills-based search on SEEK
+                if skills:
+                    try:
+                        skill_q = " ".join(f'"{s}"' for s in skills[:2])
+                        q = f'{skill_q} {location} site:seek.com.au'
+                        for r in ddgs.text(q, max_results=6):
+                            _add_result(r, "seek")
+                        _time.sleep(0.6)
+                    except Exception as ex:
+                        log(f"Skills SEEK search failed: {ex}")
+
+                # Search 4: Broad search across all job boards by title + skills
                 try:
-                    q = f'{titles[0]} {location} job opening -agency -recruitment -staffing -"on behalf"'
+                    skill_hint = skills[0] if skills else ""
+                    q = f'{titles[0]} {skill_hint} {location} jobs -agency -recruitment -staffing'
                     for r in ddgs.text(q, max_results=8):
                         url = r.get("href") or r.get("url", "")
-                        # Only include results that look like job listings
-                        if url and any(x in url for x in ["seek.com", "indeed.com", "glassdoor.com", "linkedin.com/jobs", "jora.com", "adzuna.com", "jobsearch.gov", "jobs."]):
+                        if url and any(x in url for x in JOB_BOARD_DOMAINS):
                             _add_result(r, "web")
-                    _time.sleep(0.5)
+                    _time.sleep(0.6)
                 except Exception as ex:
                     log(f"Broad search failed: {ex}")
 
