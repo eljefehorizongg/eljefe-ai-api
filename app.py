@@ -238,8 +238,8 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
         )
 
         score_resp = client.messages.create(
-            model="claude-haiku-4-5",
-            max_tokens=1200,
+            model="claude-haiku-5-5",
+            max_tokens=1500,
             system=[{"type": "text",
                       "text": f"You score job fit for a recruiter. Candidate CV:\n\n{cv_text[:4000]}",
                       "cache_control": {"type": "ephemeral"}}],
