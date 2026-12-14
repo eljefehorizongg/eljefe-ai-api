@@ -1815,7 +1815,7 @@ def cron_follow_up_reminders():
             )
             html = f"""
 <div style="font-family:-apple-system,sans-serif;background:#0d0d0d;color:#e2e8f0;padding:32px;max-width:520px;margin:0 auto;border-radius:12px">
-  <div style="color:#81e4c4;font-size:12px;font-weight:700;letter-spacing:2px;text-transform:uppercase;margin-bottom:8px">El Jefe AI</div>
+  <img src="https://eljefe.tech/logo.png" alt="El Jefe" style="height:24px;margin-bottom:20px;display:block" />
   <h1 style="font-size:20px;font-weight:700;margin:0 0 8px">Follow-up reminder</h1>
   <p style="color:#64748b;font-size:14px;margin:0 0 24px">
     {len(candidates)} candidate{'s' if len(candidates) > 1 else ''} in <strong style="color:#38bdf8">Contacted</strong> with no activity for 7+ days.
@@ -1828,7 +1828,7 @@ def cron_follow_up_reminders():
     </tr></thead>
     <tbody>{rows_html}</tbody>
   </table>
-  <a href="https://eljefe-ai-frontend-681n.vercel.app" style="display:inline-block;margin-top:24px;background:#81e4c4;color:#0d0d0d;padding:10px 20px;border-radius:8px;font-weight:700;font-size:13px;text-decoration:none">Open El Jefe AI →</a>
+  <a href="https://eljefe.tech" style="display:inline-block;margin-top:24px;background:#81e4c4;color:#0d0d0d;padding:10px 20px;border-radius:8px;font-weight:700;font-size:13px;text-decoration:none">Open El Jefe →</a>
 </div>"""
             _req.post("https://api.resend.com/emails",
                 headers={"Authorization": f"Bearer {resend_key}", "Content-Type": "application/json"},
@@ -1872,7 +1872,7 @@ def create_share(project_id):
         "user_id": user_id, "expires_at": expires_at,
     }).execute()
 
-    frontend_url = os.environ.get("FRONTEND_URL", "https://eljefe-ai-frontend-681n.vercel.app")
+    frontend_url = os.environ.get("FRONTEND_URL", "https://eljefe.tech")
     return jsonify({"token": token, "url": f"{frontend_url}/share/{token}", "expires_at": expires_at})
 
 
@@ -2026,11 +2026,11 @@ def post_share_comment(token):
                         decision_label = {"interested": "Interested — please arrange an interview",
                                           "need_more": "Needs more information",
                                           "not_suitable": "Not suitable for this role"}.get(decision, decision)
-                        app_url = "https://eljefe-ai-frontend-681n.vercel.app"
+                        app_url = os.environ.get("FRONTEND_URL", "https://eljefe.tech")
                         project_url = f"{app_url}/project/{project_id}" if project_id else app_url
                         html = f"""
 <div style="font-family:-apple-system,sans-serif;background:#0d0d0d;color:#e2e8f0;padding:32px;max-width:520px;margin:0 auto;border-radius:12px">
-  <div style="color:#81e4c4;font-size:12px;font-weight:700;letter-spacing:2px;text-transform:uppercase;margin-bottom:8px">El Jefe AI</div>
+  <img src="https://eljefe.tech/logo.png" alt="El Jefe" style="height:24px;margin-bottom:20px;display:block" />
   <h1 style="font-size:20px;font-weight:700;margin:0 0 16px">{emoji} Hiring Manager Decision</h1>
   <div style="background:#111111;border:1px solid #1e293b;border-radius:10px;padding:16px 20px;margin-bottom:20px">
     <p style="margin:0 0 6px;font-size:13px;color:#64748b;text-transform:uppercase;letter-spacing:1px;font-weight:600">Candidate</p>
