@@ -1,4 +1,6 @@
 import os
+import uuid
+import json
 import stripe
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from flask import Flask, request, jsonify
@@ -27,6 +29,128 @@ def refresh_supabase():
     supabase = create_client(os.getenv("SUPABASE_URL"), os.getenv("SUPABASE_SECRET_KEY"))
 
 CREDIT_COSTS = {"screen": 1, "screen_page": 5, "market_map": 2, "hiring_manager": 1, "share": 5}
+
+# ── Market Map in-memory job store ─────────────────────────────────────────
+_mm_jobs = {}  # job_id -> {status, log, results, cv_text, candidate_name, error}
+
+_RECRUITER_PHRASES = [
+    "our client", "confidential client", "leading recruitment", "talent acquisition partner",
+    "staffing agency", "placement agency", "executive search firm", "on behalf of our client",
+    "retained search", "our client is", "working with a leading",
+]
+
+def _is_recruiter_posting(title: str, company: str, snippet: str) -> bool:
+    combined = f"{title} {company} {snippet}".lower()
+    return any(p in combined for p in _RECRUITER_PHRASES)
+
+
+def _run_market_map(job_id: str, cv_text: str, candidate_name: str):
+    def log(msg):
+        _mm_jobs[job_id]["log"].append(msg)
+
+    try:
+        import anthropic as _ant
+        import requests as req
+
+        client = _ant.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY"))
+
+        log("Analysing candidate profile…")
+        extract_resp = client.messages.create(
+            model="claude-haiku-4-5",
+            max_tokens=300,
+            system="Extract job search terms from a CV. Respond ONLY as valid JSON.",
+            messages=[{"role": "user", "content":
+                f'From this CV extract: 3 job title search variants (most specific first), primary city+country location, main industry.\n\nCV:\n{cv_text[:3000]}\n\nJSON: {{"titles":["..."],"location":"...","industry":"..."}}'
+            }],
+        )
+        try:
+            search_data = json.loads(extract_resp.content[0].text)
+        except Exception:
+            search_data = {"titles": [candidate_name], "location": "", "industry": ""}
+
+        titles = (search_data.get("titles") or [candidate_name])[:3]
+        location = search_data.get("location", "")
+        log(f"Searching for: {', '.join(titles)}")
+
+        raw_jobs = []
+        seen_urls = set()
+
+        try:
+            from duckduckgo_search import DDGS
+            boards = ["site:linkedin.com/jobs", "site:seek.com.au", "site:glassdoor.com", "site:indeed.com"]
+            with DDGS() as ddgs:
+                for title in titles:
+                    for board in boards[:3]:
+                        try:
+                            q = f'"{title}" {"(" + location + ")" if location else ""} {board} -recruiter -agency'
+                            for r in ddgs.text(q, max_results=5):
+                                url = r.get("href", "")
+                                if url and url not in seen_urls:
+                                    seen_urls.add(url)
+                                    raw_jobs.append({
+                                        "title": r.get("title", ""),
+                                        "url": url,
+                                        "snippet": r.get("body", ""),
+                                        "source": board.split(":")[1].split("/")[0],
+                                    })
+                        except Exception:
+                            pass
+        except ImportError:
+            log("Job search library not installed — skipping live search.")
+
+        log(f"Found {len(raw_jobs)} listings, filtering…")
+        filtered = [j for j in raw_jobs if not _is_recruiter_posting(j["title"], "", j["snippet"])]
+        log(f"{len(filtered)} direct employer postings. Scoring…")
+
+        if not filtered:
+            _mm_jobs[job_id].update({"status": "done", "results": []})
+            log("No direct employer postings found.")
+            return
+
+        jobs_text = "\n\n".join(
+            f"JOB {i+1}:\nTitle: {j['title']}\nURL: {j['url']}\nSummary: {j['snippet'][:250]}"
+            for i, j in enumerate(filtered[:20])
+        )
+
+        score_resp = client.messages.create(
+            model="claude-haiku-4-5",
+            max_tokens=1200,
+            system=[{"type": "text",
+                      "text": f"You score job fit for a recruiter. Candidate CV:\n\n{cv_text[:4000]}",
+                      "cache_control": {"type": "ephemeral"}}],
+            messages=[{"role": "user", "content":
+                f'Score each job for fit (0-100). Extract company name and clean role title.\n\n{jobs_text}\n\nRespond ONLY as JSON array: [{{"index":1,"company":"...","role":"...","fit_score":85,"reason":"one sentence"}}]'
+            }],
+        )
+
+        try:
+            scored = json.loads(score_resp.content[0].text)
+        except Exception:
+            scored = []
+
+        results = []
+        for s in scored:
+            idx = s.get("index", 0) - 1
+            if 0 <= idx < len(filtered):
+                j = filtered[idx]
+                results.append({
+                    "company": s.get("company", ""),
+                    "role": s.get("role") or j["title"],
+                    "fit_score": s.get("fit_score", 0),
+                    "reason": s.get("reason", ""),
+                    "url": j["url"],
+                    "source": j["source"],
+                })
+
+        results.sort(key=lambda x: x["fit_score"], reverse=True)
+        _mm_jobs[job_id].update({"status": "done", "results": results[:10]})
+        log(f"Done — {len(results[:10])} roles ranked.")
+
+    except Exception as e:
+        _mm_jobs[job_id].update({"status": "error", "error": str(e)})
+        _mm_jobs[job_id]["log"].append(f"Error: {e}")
+
+# ───────────────────────────────────────────────────────────────────────────
 
 CREDIT_PACKS = {
     "starter": {"credits": 100, "price_cents": 2900,  "price_id": "price_1UfIFLH97w3XO1gYcCfVwpAX"},
@@ -2111,6 +2235,89 @@ def get_share_comments(project_id):
         .order("created_at", desc=False)\
         .execute()
     return jsonify(comments.data or [])
+
+
+@app.route("/api/candidates/<candidate_id>/market-map", methods=["POST"])
+def start_market_map(candidate_id):
+    try:
+        user_id = get_user(request)
+    except ValueError:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    credits_row = supabase.table("credits").select("credits").eq("user_id", user_id).single().execute()
+    current = credits_row.data["credits"] if credits_row.data else 0
+    cost = CREDIT_COSTS["market_map"]
+    if current < cost:
+        return jsonify({"error": "Insufficient credits"}), 402
+
+    cand = supabase.table("candidates").select("name, role, cv_text").eq("id", candidate_id).single().execute()
+    if not cand.data:
+        return jsonify({"error": "Candidate not found"}), 404
+
+    cv_text = (cand.data.get("cv_text") or "").strip()
+    if not cv_text:
+        return jsonify({"error": "No CV text available for this candidate"}), 400
+
+    supabase.table("credits").update({"credits": current - cost}).eq("user_id", user_id).execute()
+
+    job_id = str(uuid.uuid4())
+    _mm_jobs[job_id] = {
+        "status": "running", "log": [], "results": [],
+        "cv_text": cv_text, "candidate_name": cand.data.get("name", ""),
+    }
+    threading.Thread(target=_run_market_map, args=(job_id, cv_text, cand.data.get("name", "")), daemon=True).start()
+    return jsonify({"job_id": job_id})
+
+
+@app.route("/api/market-map/<job_id>", methods=["GET"])
+def poll_market_map(job_id):
+    job = _mm_jobs.get(job_id)
+    if not job:
+        return jsonify({"error": "Job not found"}), 404
+    return jsonify({"status": job["status"], "log": job["log"],
+                    "results": job.get("results", []), "error": job.get("error")})
+
+
+@app.route("/api/market-map/<job_id>/draft-email", methods=["POST"])
+def draft_market_email(job_id):
+    try:
+        user_id = get_user(request)
+    except ValueError:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    job = _mm_jobs.get(job_id)
+    if not job:
+        return jsonify({"error": "Job not found"}), 404
+
+    body = request.json or {}
+    job_index = body.get("job_index", 0)
+    results = job.get("results", [])
+    if job_index >= len(results):
+        return jsonify({"error": "Invalid job index"}), 400
+
+    target = results[job_index]
+    cv_text = job.get("cv_text", "")
+    candidate_name = job.get("candidate_name", "the candidate")
+
+    template_text = ""
+    try:
+        tmpl = supabase.table("user_templates").select("body").eq("user_id", user_id).eq("template_type", "email_outreach").single().execute()
+        if tmpl.data:
+            template_text = f"\n\nStyle guide (match this voice and tone):\n{tmpl.data['body']}"
+    except Exception:
+        pass
+
+    import anthropic as _ant
+    client = _ant.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY"))
+    resp = client.messages.create(
+        model="claude-haiku-4-5",
+        max_tokens=400,
+        system=f"You are a recruiter writing a brief outreach email to a hiring manager about placing a candidate.{template_text}",
+        messages=[{"role": "user", "content":
+            f"Write a short recruiter outreach email (4-6 sentences, no subject line).\n\nCandidate: {candidate_name}\nTarget role: {target['role']} at {target['company']}\nWhy they fit: {target.get('reason', '')}\n\nCV excerpt:\n{cv_text[:800]}"
+        }],
+    )
+    return jsonify({"email": resp.content[0].text})
 
 
 if __name__ == "__main__":
