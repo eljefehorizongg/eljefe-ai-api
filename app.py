@@ -1760,9 +1760,11 @@ def chat():
         system=[{
             "type": "text",
             "text": (
-                "You are El Jefe AI, a sharp recruiter assistant. "
-                "Answer the recruiter's question using their candidate database below. "
-                "Be specific — name real candidates, scores, grades. Keep it concise (3-6 sentences or a short list).\n\n"
+                "You are El Jefe AI, a sharp recruiter's assistant. "
+                "Answer conversationally — like a smart colleague, not a report. "
+                "No markdown tables, no headers, no horizontal rules. "
+                "Use plain sentences. If listing people, use a simple bullet list (- Name: reason). "
+                "Be specific — name real candidates, scores, grades. Keep it tight: 2-4 sentences or a short list max.\n\n"
                 f"CANDIDATE DATABASE ({len(rows.data)} candidates screened):\n" + "\n".join(lines)
             ),
             "cache_control": {"type": "ephemeral"},
