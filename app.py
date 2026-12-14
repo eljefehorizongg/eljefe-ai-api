@@ -222,31 +222,57 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
 
         raw_jobs = []
         seen_urls = set()
+        import time as _time
+
+        def _add_result(r: dict, source: str) -> None:
+            url = r.get("href") or r.get("url", "")
+            if url and url not in seen_urls:
+                seen_urls.add(url)
+                raw_jobs.append({
+                    "title": r.get("title", ""),
+                    "url": url,
+                    "snippet": r.get("body") or r.get("description", ""),
+                    "source": source,
+                })
 
         try:
             from duckduckgo_search import DDGS
-            boards = ["site:linkedin.com/jobs", "site:seek.com.au", "site:glassdoor.com", "site:indeed.com"]
             with DDGS() as ddgs:
-                for title in titles:
-                    for board in boards[:3]:
-                        try:
-                            q = f'"{title}" {"(" + location + ")" if location else ""} {board} -recruiter -agency'
-                            for r in ddgs.text(q, max_results=5):
-                                url = r.get("href", "")
-                                if url and url not in seen_urls:
-                                    seen_urls.add(url)
-                                    raw_jobs.append({
-                                        "title": r.get("title", ""),
-                                        "url": url,
-                                        "snippet": r.get("body", ""),
-                                        "source": board.split(":")[1].split("/")[0],
-                                    })
-                        except Exception:
-                            pass
+                # Search 1: SEEK (AU/NZ — most reliable for direct employer postings)
+                for title in titles[:2]:
+                    try:
+                        q = f'{title} {location} site:seek.com.au'
+                        for r in ddgs.text(q, max_results=6):
+                            _add_result(r, "seek")
+                        _time.sleep(0.5)
+                    except Exception as ex:
+                        log(f"SEEK search failed: {ex}")
+
+                # Search 2: Indeed
+                for title in titles[:2]:
+                    try:
+                        q = f'{title} {location} site:indeed.com'
+                        for r in ddgs.text(q, max_results=5):
+                            _add_result(r, "indeed")
+                        _time.sleep(0.5)
+                    except Exception as ex:
+                        log(f"Indeed search failed: {ex}")
+
+                # Search 3: Broad search — job boards without site restriction
+                try:
+                    q = f'{titles[0]} {location} job opening -agency -recruitment -staffing -"on behalf"'
+                    for r in ddgs.text(q, max_results=8):
+                        url = r.get("href") or r.get("url", "")
+                        # Only include results that look like job listings
+                        if url and any(x in url for x in ["seek.com", "indeed.com", "glassdoor.com", "linkedin.com/jobs", "jora.com", "adzuna.com", "jobsearch.gov", "jobs."]):
+                            _add_result(r, "web")
+                    _time.sleep(0.5)
+                except Exception as ex:
+                    log(f"Broad search failed: {ex}")
+
         except ImportError:
             log("Job search library not installed — skipping live search.")
 
-        log(f"Found {len(raw_jobs)} listings, filtering…")
         filtered = [j for j in raw_jobs if not _is_recruiter_posting(j["title"], "", j["snippet"])]
         log(f"{len(filtered)} direct employer postings. Scoring…")
 
