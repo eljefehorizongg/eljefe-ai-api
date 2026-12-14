@@ -44,7 +44,115 @@ def _is_recruiter_posting(title: str, company: str, snippet: str) -> bool:
     return any(p in combined for p in _RECRUITER_PHRASES)
 
 
-def _run_market_map(job_id: str, cv_text: str, candidate_name: str, linkedin_url: str = ""):
+def _persist_market_map(job_id: str, results: list, candidate_name: str,
+                        candidate_id: str, user_id: str) -> None:
+    """Store results to Supabase, fire in-app notification, send email."""
+    import requests as _req
+    from datetime import datetime, timezone
+
+    app_url = os.environ.get("FRONTEND_URL", "https://eljefe.tech")
+
+    # 1. Persist results on candidate row
+    if candidate_id:
+        try:
+            supabase.table("candidates").update({
+                "market_map_results": results,
+                "market_map_updated_at": datetime.now(timezone.utc).isoformat(),
+            }).eq("id", candidate_id).execute()
+        except Exception:
+            pass
+
+    if not user_id:
+        return
+
+    count = len(results)
+    top = results[0] if results else None
+
+    # 2. In-app notification
+    try:
+        supabase.table("notifications").insert({
+            "user_id": user_id,
+            "type": "market_map_complete",
+            "title": f"Market map ready — {candidate_name}",
+            "body": (f"{count} roles found · Top: {top['company']} ({top['fit_score']}%)" if top
+                     else "No direct employer postings found"),
+            "candidate_id": candidate_id or None,
+            "payload": {"job_id": job_id, "count": count},
+        }).execute()
+    except Exception:
+        pass
+
+    # 3. Email via Resend
+    resend_key = os.environ.get("RESEND_API_KEY", "")
+    if not resend_key:
+        return
+    try:
+        user_resp = supabase.auth.admin.get_user_by_id(user_id)
+        user_email = user_resp.user.email if user_resp and user_resp.user else None
+        if not user_email:
+            return
+
+        # Try to get/create a share token for a nicer link
+        share_url = f"{app_url}/project"
+        if candidate_id:
+            try:
+                token = str(uuid.uuid4()).replace("-", "")
+                supabase.table("candidates").update({"market_map_share_token": token}).eq("id", candidate_id).execute()
+                share_url = f"{app_url}/market-map/{token}"
+            except Exception:
+                share_url = f"{app_url}/project"
+
+        rows_html = "".join(
+            f"""<tr style="border-bottom:1px solid #1e293b">
+              <td style="padding:10px 12px;color:#e2e8f0;font-size:13px">{j['company']}</td>
+              <td style="padding:10px 12px;color:#94a3b8;font-size:13px">{j['role']}</td>
+              <td style="padding:10px 12px;text-align:center">
+                <span style="background:{'#166534' if j['fit_score']>=70 else '#713f12' if j['fit_score']>=45 else '#3b1f1f'};
+                      color:{'#4ade80' if j['fit_score']>=70 else '#fbbf24' if j['fit_score']>=45 else '#f87171'};
+                      padding:2px 8px;border-radius:9999px;font-size:11px;font-weight:700">{j['fit_score']}%</span>
+              </td>
+              <td style="padding:10px 12px">
+                <a href="{j['url']}" style="color:#81e4c4;font-size:12px;text-decoration:none">View →</a>
+              </td>
+            </tr>"""
+            for j in results
+        ) if results else "<tr><td colspan='4' style='padding:16px;color:#475569;text-align:center'>No direct employer postings found</td></tr>"
+
+        html = f"""
+<div style="font-family:-apple-system,sans-serif;background:#0d0d0d;color:#e2e8f0;padding:32px;max-width:580px;margin:0 auto;border-radius:12px">
+  <img src="https://eljefe.tech/logo.png" alt="El Jefe" style="height:24px;margin-bottom:20px;display:block" />
+  <h1 style="font-size:20px;font-weight:700;margin:0 0 4px">🗺 Market Map Ready</h1>
+  <p style="margin:0 0 20px;color:#64748b;font-size:14px">{candidate_name} · {count} role{'' if count==1 else 's'} found</p>
+  <table style="width:100%;border-collapse:collapse;background:#111111;border:1px solid #1e293b;border-radius:10px;overflow:hidden">
+    <thead>
+      <tr style="background:#0d0d0d;border-bottom:1px solid #1e293b">
+        <th style="padding:10px 12px;text-align:left;font-size:11px;color:#64748b;text-transform:uppercase;letter-spacing:0.5px">Company</th>
+        <th style="padding:10px 12px;text-align:left;font-size:11px;color:#64748b;text-transform:uppercase;letter-spacing:0.5px">Role</th>
+        <th style="padding:10px 12px;text-align:center;font-size:11px;color:#64748b;text-transform:uppercase;letter-spacing:0.5px">Fit</th>
+        <th style="padding:10px 12px;font-size:11px;color:#64748b;text-transform:uppercase;letter-spacing:0.5px"></th>
+      </tr>
+    </thead>
+    <tbody>{rows_html}</tbody>
+  </table>
+  <div style="margin-top:24px">
+    <a href="{share_url}" style="display:inline-block;background:#81e4c4;color:#0d0d0d;padding:12px 24px;border-radius:8px;font-weight:700;font-size:13px;text-decoration:none">View market map →</a>
+  </div>
+</div>"""
+
+        _req.post("https://api.resend.com/emails",
+            headers={"Authorization": f"Bearer {resend_key}", "Content-Type": "application/json"},
+            json={"from": "El Jefe AI <noreply@eljefe.ai>",
+                  "to": [user_email],
+                  "subject": f"🗺 Market map ready — {candidate_name} ({count} roles)",
+                  "html": html},
+            timeout=10,
+        )
+    except Exception:
+        pass
+
+
+def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
+                    linkedin_url: str = "", user_id: str = "", candidate_id: str = ""):
     def log(msg):
         _mm_jobs[job_id]["log"].append(msg)
 
@@ -121,6 +229,7 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str, linkedin_url
         if not filtered:
             _mm_jobs[job_id].update({"status": "done", "results": []})
             log("No direct employer postings found.")
+            _persist_market_map(job_id, [], candidate_name, candidate_id, user_id)
             return
 
         jobs_text = "\n\n".join(
@@ -159,8 +268,10 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str, linkedin_url
                 })
 
         results.sort(key=lambda x: x["fit_score"], reverse=True)
-        _mm_jobs[job_id].update({"status": "done", "results": results[:10]})
-        log(f"Done — {len(results[:10])} roles ranked.")
+        final = results[:10]
+        _mm_jobs[job_id].update({"status": "done", "results": final})
+        log(f"Done — {len(final)} roles ranked.")
+        _persist_market_map(job_id, final, candidate_name, candidate_id, user_id)
 
     except Exception as e:
         _mm_jobs[job_id]["log"].append(f"Error: {e}")
@@ -2297,7 +2408,11 @@ def start_market_map(candidate_id):
         "status": "running", "log": [], "results": [],
         "cv_text": cv_text, "candidate_name": cand.data.get("name", ""),
     }
-    threading.Thread(target=_run_market_map, args=(job_id, cv_text, cand.data.get("name", ""), linkedin_url), daemon=True).start()
+    threading.Thread(
+        target=_run_market_map,
+        args=(job_id, cv_text, cand.data.get("name", ""), linkedin_url, user_id, candidate_id),
+        daemon=True,
+    ).start()
     return jsonify({"job_id": job_id})
 
 
@@ -2308,6 +2423,91 @@ def poll_market_map(job_id):
         return jsonify({"error": "Job not found"}), 404
     return jsonify({"status": job["status"], "log": job["log"],
                     "results": job.get("results", []), "error": job.get("error")})
+
+
+@app.route("/api/candidates/<candidate_id>/market-map/share", methods=["POST"])
+def create_market_map_share(candidate_id):
+    """Generate (or return existing) a shareable token for a candidate's market map results."""
+    try:
+        user_id = get_user(request)
+    except ValueError:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    cand = supabase.table("candidates").select("name, market_map_results, market_map_share_token")\
+        .eq("id", candidate_id).eq("user_id", user_id).single().execute()
+    if not cand.data:
+        return jsonify({"error": "Candidate not found"}), 404
+    if not cand.data.get("market_map_results"):
+        return jsonify({"error": "No market map results yet"}), 400
+
+    token = cand.data.get("market_map_share_token") or str(uuid.uuid4()).replace("-", "")
+    if not cand.data.get("market_map_share_token"):
+        supabase.table("candidates").update({"market_map_share_token": token})\
+            .eq("id", candidate_id).execute()
+
+    app_url = os.environ.get("FRONTEND_URL", "https://eljefe.tech")
+    share_url = f"{app_url}/market-map/{token}"
+
+    # Email the recruiter the link
+    resend_key = os.environ.get("RESEND_API_KEY", "")
+    if resend_key:
+        try:
+            import requests as _req
+            user_resp = supabase.auth.admin.get_user_by_id(user_id)
+            user_email = user_resp.user.email if user_resp and user_resp.user else None
+            candidate_name = cand.data.get("name", "Candidate")
+            results = cand.data.get("market_map_results") or []
+            if user_email:
+                rows_html = "".join(
+                    f'<tr><td style="padding:8px 12px;color:#e2e8f0;font-size:13px">{j["company"]}</td>'
+                    f'<td style="padding:8px 12px;color:#94a3b8;font-size:13px">{j["role"]}</td>'
+                    f'<td style="padding:8px 12px;text-align:center"><span style="background:{"#166534" if j["fit_score"]>=70 else "#713f12"};'
+                    f'color:{"#4ade80" if j["fit_score"]>=70 else "#fbbf24"};padding:2px 8px;border-radius:9999px;font-size:11px;font-weight:700">{j["fit_score"]}%</span></td></tr>'
+                    for j in results[:5]
+                )
+                html = f"""
+<div style="font-family:-apple-system,sans-serif;background:#0d0d0d;color:#e2e8f0;padding:32px;max-width:520px;margin:0 auto;border-radius:12px">
+  <img src="https://eljefe.tech/logo.png" alt="El Jefe" style="height:24px;margin-bottom:20px;display:block" />
+  <h1 style="font-size:20px;font-weight:700;margin:0 0 4px">🗺 Market Map — {candidate_name}</h1>
+  <p style="margin:0 0 20px;color:#64748b;font-size:14px">{len(results)} roles found</p>
+  <table style="width:100%;border-collapse:collapse;background:#111111;border:1px solid #1e293b;border-radius:10px;overflow:hidden;margin-bottom:24px">
+    <thead><tr style="background:#0d0d0d;border-bottom:1px solid #1e293b">
+      <th style="padding:8px 12px;text-align:left;font-size:11px;color:#64748b;text-transform:uppercase">Company</th>
+      <th style="padding:8px 12px;text-align:left;font-size:11px;color:#64748b;text-transform:uppercase">Role</th>
+      <th style="padding:8px 12px;text-align:center;font-size:11px;color:#64748b;text-transform:uppercase">Fit</th>
+    </tr></thead>
+    <tbody>{rows_html}</tbody>
+  </table>
+  <a href="{share_url}" style="display:inline-block;background:#81e4c4;color:#0d0d0d;padding:12px 24px;border-radius:8px;font-weight:700;font-size:13px;text-decoration:none">View full results →</a>
+</div>"""
+                _req.post("https://api.resend.com/emails",
+                    headers={"Authorization": f"Bearer {resend_key}", "Content-Type": "application/json"},
+                    json={"from": "El Jefe AI <noreply@eljefe.ai>",
+                          "to": [user_email],
+                          "subject": f"🗺 Market map — {candidate_name}",
+                          "html": html},
+                    timeout=10,
+                )
+        except Exception:
+            pass
+
+    return jsonify({"share_url": share_url, "token": token})
+
+
+@app.route("/api/public/market-map/<token>", methods=["GET"])
+def public_market_map(token):
+    """Public endpoint — returns market map results by share token (no auth required)."""
+    cand = supabase.table("candidates")\
+        .select("name, market_map_results, market_map_updated_at")\
+        .eq("market_map_share_token", token)\
+        .single().execute()
+    if not cand.data or not cand.data.get("market_map_results"):
+        return jsonify({"error": "Not found"}), 404
+    return jsonify({
+        "candidate_name": cand.data["name"],
+        "results": cand.data["market_map_results"],
+        "updated_at": cand.data.get("market_map_updated_at"),
+    })
 
 
 @app.route("/api/market-map/<job_id>/draft-email", methods=["POST"])
