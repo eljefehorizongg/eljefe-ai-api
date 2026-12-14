@@ -370,11 +370,11 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
                       "cache_control": {"type": "ephemeral"}}],
             messages=[{"role": "user", "content":
                 f'Read each job description carefully and score how well this candidate fits (0-100). '
-                f'Extract the hiring company name and a clean role title from each JD. '
+                f'Extract the hiring company name, a clean role title, and salary band (e.g. "$90k–$110k", "$120k + super", "Competitive", or null if not stated) from each JD. '
                 f'If a listing is clearly a recruitment agency posting (not a direct employer), set fit_score to 0.\n\n'
                 f'{jobs_text}\n\n'
                 f'Respond ONLY as JSON array: '
-                f'[{{"index":1,"company":"...","role":"...","fit_score":85,"reason":"one specific sentence on why they fit or gap"}}]'
+                f'[{{"index":1,"company":"...","role":"...","salary":"$90k–$110k","fit_score":85,"reason":"one specific sentence on why they fit or gap"}}]'
             }],
         )
 
@@ -393,6 +393,7 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
                     "role": s.get("role") or j["title"],
                     "fit_score": s.get("fit_score", 0),
                     "reason": s.get("reason", ""),
+                    "salary": s.get("salary") or None,
                     "url": j["url"],
                     "source": j["source"],
                 })
