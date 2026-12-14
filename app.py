@@ -295,7 +295,7 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
             log("Job search library not installed — skipping live search.")
 
         filtered = [j for j in raw_jobs if not _is_recruiter_posting(j["title"], "", j["snippet"])]
-        log(f"{len(filtered)} direct employer postings. Scoring…")
+        log(f"{len(filtered)} listings found. Reading job ads…")
 
         if not filtered:
             _mm_jobs[job_id].update({"status": "done", "results": []})
@@ -304,19 +304,70 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
             _persist_market_map(job_id, [], candidate_name, candidate_id, user_id)
             return
 
+        # Fetch full JD from each job ad page — same approach as El Jefe Pro
+        import requests as _req
+        from bs4 import BeautifulSoup as _BS
+
+        def _fetch_jd(url: str) -> str:
+            try:
+                resp = _req.get(url, timeout=8, headers={
+                    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                })
+                if resp.status_code != 200:
+                    return ""
+                soup = _BS(resp.text, "lxml")
+                for tag in soup(["script", "style", "nav", "header", "footer", "aside"]):
+                    tag.decompose()
+                # Try common job description containers
+                for sel in [
+                    "[data-automation='jobDescription']",  # SEEK
+                    ".jobsearch-jobDescriptionText",        # Indeed
+                    "[class*='jobDescription']",
+                    "[class*='job-description']",
+                    "[id*='job-description']",
+                    "article", "main",
+                ]:
+                    el = soup.select_one(sel)
+                    if el:
+                        text = el.get_text(separator="\n", strip=True)
+                        if len(text) > 200:
+                            return text[:3000]
+                return soup.get_text(separator="\n", strip=True)[:2000]
+            except Exception:
+                return ""
+
+        # Fetch JDs for top 15 listings (cap to keep scan time reasonable)
+        candidates_to_score = filtered[:15]
+        for i, j in enumerate(candidates_to_score):
+            jd = _fetch_jd(j["url"])
+            j["jd"] = jd if jd else j["snippet"]
+            if (i + 1) % 3 == 0:
+                log(f"Read {i + 1}/{len(candidates_to_score)} job ads…")
+            _time.sleep(0.3)
+
+        log("Scoring against candidate profile…")
+
         jobs_text = "\n\n".join(
-            f"JOB {i+1}:\nTitle: {j['title']}\nURL: {j['url']}\nSummary: {j['snippet'][:250]}"
-            for i, j in enumerate(filtered[:20])
+            f"JOB {i+1}:\nTitle: {j['title']}\nURL: {j['url']}\nJob Description:\n{j['jd'][:1500]}"
+            for i, j in enumerate(candidates_to_score)
         )
 
         score_resp = client.messages.create(
             model="claude-haiku-5-5",
-            max_tokens=1500,
+            max_tokens=2000,
             system=[{"type": "text",
-                      "text": f"You score job fit for a recruiter. Candidate CV:\n\n{cv_text[:4000]}",
+                      "text": (
+                          "You are a senior recruiter scoring job fit. "
+                          "You read the full job description and the candidate's CV and assess genuine fit.\n\n"
+                          f"Candidate CV:\n\n{cv_text[:4000]}"
+                      ),
                       "cache_control": {"type": "ephemeral"}}],
             messages=[{"role": "user", "content":
-                f'Score each job for fit (0-100). Extract company name and clean role title.\n\n{jobs_text}\n\nRespond ONLY as JSON array: [{{"index":1,"company":"...","role":"...","fit_score":85,"reason":"one sentence"}}]'
+                f'Read each job description carefully and score how well this candidate fits (0-100). '
+                f'Extract the hiring company name and a clean role title from each JD.\n\n'
+                f'{jobs_text}\n\n'
+                f'Respond ONLY as JSON array: '
+                f'[{{"index":1,"company":"...","role":"...","fit_score":85,"reason":"one specific sentence on why they fit or gap"}}]'
             }],
         )
 
@@ -328,8 +379,8 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
         results = []
         for s in scored:
             idx = s.get("index", 0) - 1
-            if 0 <= idx < len(filtered):
-                j = filtered[idx]
+            if 0 <= idx < len(candidates_to_score):
+                j = candidates_to_score[idx]
                 results.append({
                     "company": s.get("company", ""),
                     "role": s.get("role") or j["title"],
