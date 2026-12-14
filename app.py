@@ -2250,7 +2250,7 @@ def start_market_map(candidate_id):
     if current < cost:
         return jsonify({"error": "Insufficient credits"}), 402
 
-    cand = supabase.table("candidates").select("name, role, cv_text").eq("id", candidate_id).single().execute()
+    cand = supabase.table("candidates").select("name, cv_text").eq("id", candidate_id).single().execute()
     if not cand.data:
         return jsonify({"error": "Candidate not found"}), 404
 
