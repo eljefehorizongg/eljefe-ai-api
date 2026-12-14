@@ -44,7 +44,7 @@ def _is_recruiter_posting(title: str, company: str, snippet: str) -> bool:
     return any(p in combined for p in _RECRUITER_PHRASES)
 
 
-def _run_market_map(job_id: str, cv_text: str, candidate_name: str):
+def _run_market_map(job_id: str, cv_text: str, candidate_name: str, linkedin_url: str = ""):
     def log(msg):
         _mm_jobs[job_id]["log"].append(msg)
 
@@ -53,6 +53,22 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str):
         import requests as req
 
         client = _ant.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY"))
+
+        # If cv_text is thin and we have a LinkedIn URL, enrich from DDGS LinkedIn snippets
+        if len(cv_text) < 300 and linkedin_url:
+            try:
+                from duckduckgo_search import DDGS
+                log("Fetching LinkedIn profile details…")
+                with DDGS() as ddgs:
+                    results = list(ddgs.text(linkedin_url, max_results=3))
+                    if not results:
+                        results = list(ddgs.text(f'site:linkedin.com/in "{candidate_name}"', max_results=3))
+                    snippets = " ".join(r.get("body", "") for r in results)
+                    if snippets:
+                        cv_text = f"{cv_text}\n\nLinkedIn profile details:\n{snippets[:2000]}"
+                        log("Profile enriched from LinkedIn.")
+            except Exception:
+                pass
 
         log("Analysing candidate profile…")
         extract_resp = client.messages.create(
@@ -2270,6 +2286,10 @@ def start_market_map(candidate_id):
         if not cv_text:
             return jsonify({"error": "No profile data available for this candidate"}), 400
 
+    # Use linkedin_url from DB first, then fall back to what the frontend passed
+    body = request.get_json(silent=True) or {}
+    linkedin_url = (cand.data.get("linkedin_url") or body.get("linkedin_url") or "").strip()
+
     supabase.table("profiles").update({"credits": current - cost}).eq("id", user_id).execute()
 
     job_id = str(uuid.uuid4())
@@ -2277,7 +2297,7 @@ def start_market_map(candidate_id):
         "status": "running", "log": [], "results": [],
         "cv_text": cv_text, "candidate_name": cand.data.get("name", ""),
     }
-    threading.Thread(target=_run_market_map, args=(job_id, cv_text, cand.data.get("name", "")), daemon=True).start()
+    threading.Thread(target=_run_market_map, args=(job_id, cv_text, cand.data.get("name", ""), linkedin_url), daemon=True).start()
     return jsonify({"job_id": job_id})
 
 
