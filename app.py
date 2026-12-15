@@ -1067,6 +1067,17 @@ def update_candidate_notes(candidate_id):
     return jsonify({"ok": True})
 
 
+@app.route("/api/candidates/<candidate_id>/name", methods=["PATCH"])
+def update_candidate_name(candidate_id):
+    user_id = get_user(request)
+    name = ((request.json or {}).get("name") or "").strip()
+    if not name:
+        return jsonify({"error": "Name required"}), 400
+    supabase.table("candidates").update({"name": name})\
+        .eq("id", candidate_id).eq("user_id", user_id).execute()
+    return jsonify({"ok": True})
+
+
 @app.route("/api/candidates/<candidate_id>/contact-info", methods=["PATCH"])
 def update_candidate_contact_info(candidate_id):
     user_id = get_user(request)
