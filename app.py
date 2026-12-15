@@ -1017,6 +1017,9 @@ def mark_candidate_sent(candidate_id):
 
 @app.route("/api/candidates/<candidate_id>", methods=["GET"])
 def get_candidate(candidate_id):
+    import re as _re
+    if not _re.match(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', candidate_id or "", _re.I):
+        return jsonify({"error": f"Invalid candidate ID: {candidate_id}"}), 400
     try:
         user_id = get_user(request)
     except ValueError as e:
