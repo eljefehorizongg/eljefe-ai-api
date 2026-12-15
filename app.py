@@ -236,8 +236,41 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
                 seen_urls.add(url)
                 raw_jobs.append({"title": title, "url": url, "snippet": snippet, "source": source})
 
+        adzuna_id  = os.environ.get("ADZUNA_APP_ID", "")
+        adzuna_key = os.environ.get("ADZUNA_APP_KEY", "")
+
+        def _adzuna(keywords: str, loc: str = "", n: int = 10) -> list:
+            """Adzuna Jobs API — official, works from cloud IPs, free tier 250/day."""
+            if not adzuna_id or not adzuna_key:
+                return []
+            try:
+                import requests as _r2
+                # Adzuna country: au for Australia, gb for UK, us for US
+                country = "au"
+                if loc and any(x in loc.lower() for x in ["uk","united kingdom","london","manchester","birmingham","sydney"]):
+                    country = "gb" if any(x in loc.lower() for x in ["uk","united kingdom","london","manchester","birmingham"]) else "au"
+                resp = _r2.get(
+                    f"https://api.adzuna.com/v1/api/jobs/{country}/search/1",
+                    params={"app_id": adzuna_id, "app_key": adzuna_key,
+                            "results_per_page": n, "what": keywords,
+                            "where": loc or "", "sort_by": "date",
+                            "content-type": "application/json"},
+                    timeout=12,
+                )
+                if resp.status_code != 200:
+                    log(f"Adzuna {country}: HTTP {resp.status_code}")
+                    return []
+                items = resp.json().get("results") or []
+                return [{"title": i.get("title", ""),
+                         "url": i.get("redirect_url", ""),
+                         "snippet": (i.get("description") or "")[:300],
+                         "source": "adzuna"} for i in items if i.get("redirect_url")]
+            except Exception as ex:
+                log(f"Adzuna error: {ex}")
+                return []
+
         def _seek_api(keywords: str, loc: str = "", n: int = 10) -> list:
-            """Query SEEK's search API directly — structured JSON, no DDG / no rate-limit risk."""
+            """SEEK search — may be blocked on cloud IPs; used as secondary source."""
             try:
                 import requests as _r2
                 resp = _r2.get(
@@ -248,47 +281,64 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
                         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                         "Accept": "application/json, text/plain, */*",
                         "Referer": "https://www.seek.com.au/",
+                        "Accept-Language": "en-AU,en;q=0.9",
                     },
                     timeout=10,
                 )
                 if resp.status_code != 200:
+                    log(f"SEEK: HTTP {resp.status_code}")
                     return []
                 items = resp.json().get("data") or []
+                log(f"SEEK returned {len(items)} listings.")
                 return [{"title": i.get("title", ""),
                          "url": f"https://www.seek.com.au/job/{i.get('id','')}",
                          "snippet": i.get("teaser", "")[:300],
                          "source": "seek"} for i in items if i.get("id")]
             except Exception as ex:
-                log(f"SEEK API error: {ex}")
+                log(f"SEEK error: {ex}")
                 return []
 
-        # Pass 1 & 2: Title searches on SEEK (direct API)
+        # Pass 1: Adzuna (primary — works reliably from cloud)
+        if adzuna_id and adzuna_key:
+            log("Searching Adzuna…")
+            for title in titles[:2]:
+                for j in _adzuna(title, location, 10):
+                    _add_job(j["title"], j["url"], j["snippet"], j["source"])
+                _time.sleep(0.3)
+            if skills:
+                for j in _adzuna(f"{titles[0]} {skills[0]}", location, 8):
+                    _add_job(j["title"], j["url"], j["snippet"], j["source"])
+            log(f"Adzuna found {len(raw_jobs)} listings so far.")
+        else:
+            log("No Adzuna API key — add ADZUNA_APP_ID + ADZUNA_APP_KEY in Railway env.")
+
+        # Pass 2: SEEK (secondary — may be blocked on cloud IPs)
+        seek_before = len(raw_jobs)
         for title in titles[:2]:
-            for j in _seek_api(f"{title}", location, 8):
+            for j in _seek_api(title, location, 8):
                 _add_job(j["title"], j["url"], j["snippet"], j["source"])
             _time.sleep(0.3)
-
-        # Pass 3: Skills-based SEEK search
         if skills:
-            skill_kw = " ".join(skills[:2])
-            for j in _seek_api(f"{titles[0]} {skill_kw}", location, 8):
+            for j in _seek_api(f"{titles[0]} {' '.join(skills[:2])}", location, 8):
                 _add_job(j["title"], j["url"], j["snippet"], j["source"])
-            _time.sleep(0.3)
+        log(f"SEEK added {len(raw_jobs) - seek_before} unique listings.")
 
-        # Pass 4: DDG fallback for non-SEEK boards (Indeed, Jora, etc.)
+        # Pass 3: DDG fallback (Indeed, Jora, etc.)
         try:
             from duckduckgo_search import DDGS
             JOB_BOARD_DOMAINS = ["indeed.com", "jora.com", "adzuna.com", "glassdoor.com", "careers."]
             with DDGS() as ddgs:
                 skill_hint = skills[0] if skills else ""
                 q = f'{titles[0]} {skill_hint} {location} jobs site:indeed.com OR site:jora.com'
+                ddg_before = len(raw_jobs)
                 for r in ddgs.text(q, max_results=6):
                     url = r.get("href") or r.get("url", "")
                     if url and any(x in url for x in JOB_BOARD_DOMAINS):
                         _add_job(r.get("title", ""), url,
                                  r.get("body") or r.get("description", ""), "web")
+                log(f"DDG added {len(raw_jobs) - ddg_before} listings.")
         except Exception as ex:
-            log(f"DDG fallback failed: {ex}")
+            log(f"DDG fallback: {ex}")
 
         log(f"Found {len(raw_jobs)} raw listings from search.")
         filtered = [j for j in raw_jobs if not _is_recruiter_posting(j["title"], "", j["snippet"])]
