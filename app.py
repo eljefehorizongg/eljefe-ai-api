@@ -1092,15 +1092,53 @@ def update_candidate_feedback(candidate_id):
 
 @app.route("/api/candidates/<candidate_id>/notes", methods=["PATCH"])
 def update_candidate_notes(candidate_id):
+    """Legacy: replace entire notes string (kept for compatibility)."""
     user_id = get_user(request)
     data = request.json or {}
     from datetime import datetime, timezone
     supabase.table("candidates").update({
-        "candidate_notes": data.get("notes"),
+        "notes": data.get("notes"),
         "last_activity_at": datetime.now(timezone.utc).isoformat(),
         "last_activity_label": "Note added",
     }).eq("id", candidate_id).eq("user_id", user_id).execute()
     return jsonify({"ok": True})
+
+
+@app.route("/api/candidates/<candidate_id>/notes/entry", methods=["POST"])
+def append_candidate_note(candidate_id):
+    """Append a new timestamped note entry to the notes JSON array."""
+    import json as _json
+    from datetime import datetime, timezone
+    user_id = get_user(request)
+    text = ((request.json or {}).get("text") or "").strip()
+    if not text:
+        return jsonify({"error": "Note text required"}), 400
+    rows = supabase.table("candidates").select("notes, user_id, project_id").eq("id", candidate_id).execute()
+    c = rows.data[0] if rows.data else None
+    if not c:
+        return jsonify({"error": "Not found"}), 404
+    if c.get("user_id") != user_id:
+        if c.get("project_id"):
+            proj = supabase.table("projects").select("id").eq("id", c["project_id"]).eq("user_id", user_id).execute()
+            if not proj.data:
+                return jsonify({"error": "Not found"}), 404
+        else:
+            return jsonify({"error": "Not found"}), 404
+    existing = c.get("notes") or ""
+    try:
+        entries = _json.loads(existing) if existing else []
+        if not isinstance(entries, list):
+            entries = [{"text": existing, "created_at": ""}] if existing else []
+    except Exception:
+        entries = [{"text": existing, "created_at": ""}] if existing else []
+    now = datetime.now(timezone.utc).isoformat()
+    entries.append({"text": text, "created_at": now})
+    supabase.table("candidates").update({
+        "notes": _json.dumps(entries),
+        "last_activity_at": now,
+        "last_activity_label": "Note added",
+    }).eq("id", candidate_id).execute()
+    return jsonify({"ok": True, "entries": entries})
 
 
 @app.route("/api/candidates/<candidate_id>/name", methods=["PATCH"])
