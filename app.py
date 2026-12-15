@@ -1097,16 +1097,14 @@ def update_candidate_notes(candidate_id):
     data = request.json or {}
     from datetime import datetime, timezone
     supabase.table("candidates").update({
-        "notes": data.get("notes"),
-        "last_activity_at": datetime.now(timezone.utc).isoformat(),
-        "last_activity_label": "Note added",
+        "candidate_notes": data.get("notes"),
     }).eq("id", candidate_id).eq("user_id", user_id).execute()
     return jsonify({"ok": True})
 
 
 @app.route("/api/candidates/<candidate_id>/notes/entry", methods=["POST"])
 def append_candidate_note(candidate_id):
-    """Append a new timestamped note entry to the notes JSON array."""
+    """Append a new timestamped note entry to the candidate_notes JSON array."""
     import json as _json
     from datetime import datetime, timezone
     try:
@@ -1114,7 +1112,7 @@ def append_candidate_note(candidate_id):
         text = ((request.json or {}).get("text") or "").strip()
         if not text:
             return jsonify({"error": "Note text required"}), 400
-        rows = supabase.table("candidates").select("notes, user_id, project_id").eq("id", candidate_id).execute()
+        rows = supabase.table("candidates").select("candidate_notes, user_id, project_id").eq("id", candidate_id).execute()
         c = rows.data[0] if rows.data else None
         if not c:
             return jsonify({"error": "Not found"}), 404
@@ -1126,7 +1124,7 @@ def append_candidate_note(candidate_id):
         if not allowed:
             return jsonify({"error": "Not found"}), 404
         # parse existing notes
-        existing = c.get("notes") or ""
+        existing = c.get("candidate_notes") or ""
         try:
             entries = _json.loads(existing) if existing else []
             if not isinstance(entries, list):
@@ -1135,7 +1133,7 @@ def append_candidate_note(candidate_id):
             entries = [{"text": existing, "created_at": ""}] if existing else []
         now = datetime.now(timezone.utc).isoformat()
         entries.append({"text": text, "created_at": now})
-        supabase.table("candidates").update({"notes": _json.dumps(entries)}).eq("id", candidate_id).execute()
+        supabase.table("candidates").update({"candidate_notes": _json.dumps(entries)}).eq("id", candidate_id).execute()
         return jsonify({"ok": True, "entries": entries})
     except ValueError:
         raise
