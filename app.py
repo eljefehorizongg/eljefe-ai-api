@@ -1028,10 +1028,14 @@ def get_candidate(candidate_id):
         return jsonify({"error": str(e)}), 500
     if not data:
         return jsonify({"error": "Not found"}), 404
-    # Ownership check: candidate must belong to this user or their project
-    if data.get("user_id") and data.get("user_id") != user_id:
-        return jsonify({"error": "Not found"}), 404
-    return jsonify(data)
+    # Ownership: candidate's user_id matches, OR their project belongs to this user
+    if data.get("user_id") == user_id:
+        return jsonify(data)
+    if data.get("project_id"):
+        proj = supabase.table("projects").select("id").eq("id", data["project_id"]).eq("user_id", user_id).execute()
+        if proj.data:
+            return jsonify(data)
+    return jsonify({"error": "Not found"}), 404
 
 
 @app.route("/api/candidates/<candidate_id>/feedback", methods=["PATCH"])
