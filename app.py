@@ -1863,10 +1863,21 @@ def format_cv(candidate_id):
 @app.route("/api/candidates/<candidate_id>/pitch", methods=["POST"])
 def pitch_candidate(candidate_id):
     user_id = get_user(request)
-    candidate = supabase.table("candidates").select("*, projects(jd_text)").eq("id", candidate_id).eq("user_id", user_id).single().execute()
-    c = candidate.data
-    cv_text = request.json.get("cv_text", "")
-    result = generate_pitch(c["projects"]["jd_text"], cv_text, c["name"])
+    rows = supabase.table("candidates").select("*, projects(jd_text)").eq("id", candidate_id).execute()
+    c = rows.data[0] if rows.data else None
+    if not c:
+        return jsonify({"error": "Not found"}), 404
+    # ownership: direct or via project
+    if c.get("user_id") != user_id:
+        if c.get("project_id"):
+            proj = supabase.table("projects").select("id").eq("id", c["project_id"]).eq("user_id", user_id).execute()
+            if not proj.data:
+                return jsonify({"error": "Not found"}), 404
+        else:
+            return jsonify({"error": "Not found"}), 404
+    cv_text = (request.json or {}).get("cv_text") or c.get("cv_text") or ""
+    jd_text = (c.get("projects") or {}).get("jd_text") or ""
+    result = generate_pitch(jd_text, cv_text, c["name"])
     supabase.table("candidates").update({"pitch_bullets": result["bullets"]}).eq("id", candidate_id).execute()
     return jsonify(result)
 
