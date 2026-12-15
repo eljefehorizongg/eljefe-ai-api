@@ -1017,12 +1017,14 @@ def mark_candidate_sent(candidate_id):
 
 @app.route("/api/candidates/<candidate_id>", methods=["GET"])
 def get_candidate(candidate_id):
-    user_id = get_user(request)
-    row = supabase.table("candidates").select(
-        "id,name,email,phone,linkedin_url,score,grade,cv_text,assessment,gap_note,"
-        "pipeline_stage,interview_feedback,notes,market_map_results,market_map_updated_at,"
-        "market_map_share_token,created_at,project_id"
-    ).eq("id", candidate_id).eq("user_id", user_id).single().execute()
+    try:
+        user_id = get_user(request)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 401
+    try:
+        row = supabase.table("candidates").select("*").eq("id", candidate_id).eq("user_id", user_id).single().execute()
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
     if not row.data:
         return jsonify({"error": "Not found"}), 404
     return jsonify(row.data)
