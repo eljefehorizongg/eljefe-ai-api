@@ -1041,6 +1041,42 @@ def get_candidate(candidate_id):
     return jsonify({"error": "Not found"}), 404
 
 
+@app.route("/api/candidates/<candidate_id>/cross-projects", methods=["GET"])
+def get_cross_projects(candidate_id):
+    try:
+        user_id = get_user(request)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 401
+    try:
+        base = supabase.table("candidates").select("email, linkedin_url").eq("id", candidate_id).execute()
+        if not base.data:
+            return jsonify([])
+        email = (base.data[0].get("email") or "").strip().lower()
+        linkedin = (base.data[0].get("linkedin_url") or "").strip()
+        rows = supabase.table("candidates")\
+            .select("id, name, score, grade, pipeline_stage, project_id, projects(id, title)")\
+            .eq("user_id", user_id).neq("id", candidate_id).execute()
+        results = []
+        seen_projects = set()
+        for r in (rows.data or []):
+            r_email = (r.get("email") or "").strip().lower()
+            r_linkedin = (r.get("linkedin_url") or "").strip()
+            match = (email and r_email and email == r_email) or (linkedin and r_linkedin and linkedin == r_linkedin)
+            if match and r.get("projects") and r["projects"]["id"] not in seen_projects:
+                seen_projects.add(r["projects"]["id"])
+                results.append({
+                    "candidate_id": r["id"],
+                    "project_id": r["projects"]["id"],
+                    "project_title": r["projects"]["title"],
+                    "pipeline_stage": r.get("pipeline_stage") or "screening",
+                    "score": r.get("score"),
+                    "grade": r.get("grade"),
+                })
+        return jsonify(results)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
 @app.route("/api/candidates/<candidate_id>/feedback", methods=["PATCH"])
 def update_candidate_feedback(candidate_id):
     user_id = get_user(request)
