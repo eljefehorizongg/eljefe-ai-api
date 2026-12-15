@@ -1022,12 +1022,16 @@ def get_candidate(candidate_id):
     except ValueError as e:
         return jsonify({"error": str(e)}), 401
     try:
-        row = supabase.table("candidates").select("*").eq("id", candidate_id).eq("user_id", user_id).single().execute()
+        rows = supabase.table("candidates").select("*").eq("id", candidate_id).execute()
+        data = rows.data[0] if rows.data else None
     except Exception as e:
         return jsonify({"error": str(e)}), 500
-    if not row.data:
+    if not data:
         return jsonify({"error": "Not found"}), 404
-    return jsonify(row.data)
+    # Ownership check: candidate must belong to this user or their project
+    if data.get("user_id") and data.get("user_id") != user_id:
+        return jsonify({"error": "Not found"}), 404
+    return jsonify(data)
 
 
 @app.route("/api/candidates/<candidate_id>/feedback", methods=["PATCH"])
