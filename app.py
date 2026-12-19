@@ -51,13 +51,29 @@ def _mm_persist(job_id: str) -> None:
     except Exception:
         pass  # in-memory is authoritative while process is alive
 
+EMAIL_FROM = "El Jefe AI <noreply@eljefe.tech>"
+
+
+def _send_email(key: str, to: str, subject: str, html: str) -> bool:
+    import requests
+    resp = requests.post(
+        "https://api.resend.com/emails",
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        json={"from": EMAIL_FROM, "to": [to], "subject": subject, "html": html},
+        timeout=10,
+    )
+    if not resp.ok:
+        print(f"Email failed: HTTP {resp.status_code} {resp.text[:300]}", flush=True)
+    return resp.ok
+
+
 def _persist_market_map(job_id: str, results: list, candidate_name: str,
                         candidate_id: str, user_id: str) -> None:
     """Store results to Supabase, fire in-app notification, send email."""
     import requests as _req
     from datetime import datetime, timezone
 
-    app_url = os.environ.get("FRONTEND_URL", "https://eljefe.tech")
+    app_url = os.environ.get("FRONTEND_URL", "https://app.eljefe.tech")
 
     # 1. Persist results on candidate row
     if candidate_id:
@@ -103,8 +119,11 @@ def _persist_market_map(job_id: str, results: list, candidate_name: str,
         share_url = f"{app_url}/project"
         if candidate_id:
             try:
-                token = str(uuid.uuid4()).replace("-", "")
-                supabase.table("candidates").update({"market_map_share_token": token}).eq("id", candidate_id).execute()
+                row = supabase.table("candidates").select("market_map_share_token").eq("id", candidate_id).execute()
+                token = row.data[0].get("market_map_share_token") if row.data else None
+                if not token:
+                    token = str(uuid.uuid4()).replace("-", "")
+                    supabase.table("candidates").update({"market_map_share_token": token}).eq("id", candidate_id).execute()
                 share_url = f"{app_url}/market-map/{token}"
             except Exception:
                 share_url = f"{app_url}/project"
@@ -127,7 +146,7 @@ def _persist_market_map(job_id: str, results: list, candidate_name: str,
 
         html = f"""
 <div style="font-family:-apple-system,sans-serif;background:#0d0d0d;color:#e2e8f0;padding:32px;max-width:580px;margin:0 auto;border-radius:12px">
-  <img src="https://eljefe.tech/logo.png" alt="El Jefe" style="height:24px;margin-bottom:20px;display:block" />
+  <img src="https://app.eljefe.tech/logo.png" alt="El Jefe" style="height:24px;margin-bottom:20px;display:block" />
   <h1 style="font-size:20px;font-weight:700;margin:0 0 4px">🗺 Market Map Ready</h1>
   <p style="margin:0 0 20px;color:#64748b;font-size:14px">{candidate_name} · {count} role{'' if count==1 else 's'} found</p>
   <table style="width:100%;border-collapse:collapse;background:#111111;border:1px solid #1e293b;border-radius:10px;overflow:hidden">
@@ -146,16 +165,9 @@ def _persist_market_map(job_id: str, results: list, candidate_name: str,
   </div>
 </div>"""
 
-        _req.post("https://api.resend.com/emails",
-            headers={"Authorization": f"Bearer {resend_key}", "Content-Type": "application/json"},
-            json={"from": "El Jefe AI <noreply@eljefe.ai>",
-                  "to": [user_email],
-                  "subject": f"🗺 Market map ready — {candidate_name} ({count} roles)",
-                  "html": html},
-            timeout=10,
-        )
-    except Exception:
-        pass
+        _send_email(resend_key, user_email, f"🗺 Market map ready — {candidate_name} ({count} roles)", html)
+    except Exception as ex:
+        print(f"Email failed: {ex}", flush=True)
 
 
 def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
@@ -2243,7 +2255,7 @@ def cron_follow_up_reminders():
             )
             html = f"""
 <div style="font-family:-apple-system,sans-serif;background:#0d0d0d;color:#e2e8f0;padding:32px;max-width:520px;margin:0 auto;border-radius:12px">
-  <img src="https://eljefe.tech/logo.png" alt="El Jefe" style="height:24px;margin-bottom:20px;display:block" />
+  <img src="https://app.eljefe.tech/logo.png" alt="El Jefe" style="height:24px;margin-bottom:20px;display:block" />
   <h1 style="font-size:20px;font-weight:700;margin:0 0 8px">Follow-up reminder</h1>
   <p style="color:#64748b;font-size:14px;margin:0 0 24px">
     {len(candidates)} candidate{'s' if len(candidates) > 1 else ''} in <strong style="color:#38bdf8">Contacted</strong> with no activity for 7+ days.
@@ -2256,17 +2268,12 @@ def cron_follow_up_reminders():
     </tr></thead>
     <tbody>{rows_html}</tbody>
   </table>
-  <a href="https://eljefe.tech" style="display:inline-block;margin-top:24px;background:#81e4c4;color:#0d0d0d;padding:10px 20px;border-radius:8px;font-weight:700;font-size:13px;text-decoration:none">Open El Jefe →</a>
+  <a href="https://app.eljefe.tech" style="display:inline-block;margin-top:24px;background:#81e4c4;color:#0d0d0d;padding:10px 20px;border-radius:8px;font-weight:700;font-size:13px;text-decoration:none">Open El Jefe →</a>
 </div>"""
-            _req.post("https://api.resend.com/emails",
-                headers={"Authorization": f"Bearer {resend_key}", "Content-Type": "application/json"},
-                json={"from": "El Jefe AI <noreply@eljefe.ai>", "to": [email],
-                      "subject": f"⏰ {len(candidates)} candidate{'s' if len(candidates) > 1 else ''} need a follow-up",
-                      "html": html},
-                timeout=10,
-            )
-            sent += 1
-        except Exception:
+            if _send_email(resend_key, email, f"⏰ {len(candidates)} candidate{'s' if len(candidates) > 1 else ''} need a follow-up", html):
+                sent += 1
+        except Exception as ex:
+            print(f"Email failed: {ex}", flush=True)
             continue
 
     return jsonify({"ok": True, "sent": sent, "stale": len(rows.data)})
@@ -2300,7 +2307,7 @@ def create_share(project_id):
         "user_id": user_id, "expires_at": expires_at,
     }).execute()
 
-    frontend_url = os.environ.get("FRONTEND_URL", "https://eljefe.tech")
+    frontend_url = os.environ.get("FRONTEND_URL", "https://app.eljefe.tech")
     return jsonify({"token": token, "url": f"{frontend_url}/share/{token}", "expires_at": expires_at})
 
 
@@ -2454,11 +2461,11 @@ def post_share_comment(token):
                         decision_label = {"interested": "Interested — please arrange an interview",
                                           "need_more": "Needs more information",
                                           "not_suitable": "Not suitable for this role"}.get(decision, decision)
-                        app_url = os.environ.get("FRONTEND_URL", "https://eljefe.tech")
+                        app_url = os.environ.get("FRONTEND_URL", "https://app.eljefe.tech")
                         project_url = f"{app_url}/project/{project_id}" if project_id else app_url
                         html = f"""
 <div style="font-family:-apple-system,sans-serif;background:#0d0d0d;color:#e2e8f0;padding:32px;max-width:520px;margin:0 auto;border-radius:12px">
-  <img src="https://eljefe.tech/logo.png" alt="El Jefe" style="height:24px;margin-bottom:20px;display:block" />
+  <img src="https://app.eljefe.tech/logo.png" alt="El Jefe" style="height:24px;margin-bottom:20px;display:block" />
   <h1 style="font-size:20px;font-weight:700;margin:0 0 16px">{emoji} Hiring Manager Decision</h1>
   <div style="background:#111111;border:1px solid #1e293b;border-radius:10px;padding:16px 20px;margin-bottom:20px">
     <p style="margin:0 0 6px;font-size:13px;color:#64748b;text-transform:uppercase;letter-spacing:1px;font-weight:600">Candidate</p>
@@ -2472,17 +2479,9 @@ def post_share_comment(token):
   </div>
   <a href="{project_url}" style="display:inline-block;background:#81e4c4;color:#0d0d0d;padding:12px 24px;border-radius:8px;font-weight:700;font-size:13px;text-decoration:none">Open in El Jefe →</a>
 </div>"""
-                        import requests as _req2
-                        _req2.post("https://api.resend.com/emails",
-                            headers={"Authorization": f"Bearer {resend_key}", "Content-Type": "application/json"},
-                            json={"from": "El Jefe AI <noreply@eljefe.ai>",
-                                  "to": [recruiter_email],
-                                  "subject": f"{emoji} {notif_title}",
-                                  "html": html},
-                            timeout=10,
-                        )
-                except Exception:
-                    pass
+                        _send_email(resend_key, recruiter_email, f"{emoji} {notif_title}", html)
+                except Exception as ex:
+                    print(f"Email failed: {ex}", flush=True)
         except Exception:
             pass
 
@@ -2648,7 +2647,7 @@ def create_market_map_share(candidate_id):
         supabase.table("candidates").update({"market_map_share_token": token})\
             .eq("id", candidate_id).execute()
 
-    app_url = os.environ.get("FRONTEND_URL", "https://eljefe.tech")
+    app_url = os.environ.get("FRONTEND_URL", "https://app.eljefe.tech")
     share_url = f"{app_url}/market-map/{token}"
 
     # Email the recruiter the link
@@ -2670,7 +2669,7 @@ def create_market_map_share(candidate_id):
                 )
                 html = f"""
 <div style="font-family:-apple-system,sans-serif;background:#0d0d0d;color:#e2e8f0;padding:32px;max-width:520px;margin:0 auto;border-radius:12px">
-  <img src="https://eljefe.tech/logo.png" alt="El Jefe" style="height:24px;margin-bottom:20px;display:block" />
+  <img src="https://app.eljefe.tech/logo.png" alt="El Jefe" style="height:24px;margin-bottom:20px;display:block" />
   <h1 style="font-size:20px;font-weight:700;margin:0 0 4px">🗺 Market Map — {candidate_name}</h1>
   <p style="margin:0 0 20px;color:#64748b;font-size:14px">{len(results)} roles found</p>
   <table style="width:100%;border-collapse:collapse;background:#111111;border:1px solid #1e293b;border-radius:10px;overflow:hidden;margin-bottom:24px">
@@ -2683,16 +2682,9 @@ def create_market_map_share(candidate_id):
   </table>
   <a href="{share_url}" style="display:inline-block;background:#81e4c4;color:#0d0d0d;padding:12px 24px;border-radius:8px;font-weight:700;font-size:13px;text-decoration:none">View full results →</a>
 </div>"""
-                _req.post("https://api.resend.com/emails",
-                    headers={"Authorization": f"Bearer {resend_key}", "Content-Type": "application/json"},
-                    json={"from": "El Jefe AI <noreply@eljefe.ai>",
-                          "to": [user_email],
-                          "subject": f"🗺 Market map — {candidate_name}",
-                          "html": html},
-                    timeout=10,
-                )
-        except Exception:
-            pass
+                _send_email(resend_key, user_email, f"🗺 Market map — {candidate_name}", html)
+        except Exception as ex:
+            print(f"Email failed: {ex}", flush=True)
 
     return jsonify({"share_url": share_url, "token": token})
 
