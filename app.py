@@ -195,6 +195,7 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
         extract_resp = client.messages.create(
             model="claude-haiku-5-5",
             max_tokens=400,
+            thinking={"type": "disabled"},
             system="Extract job search terms from a CV. Respond ONLY as valid JSON.",
             messages=[{"role": "user", "content":
                 f'From this CV extract:\n'
@@ -207,12 +208,14 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
             }],
         )
         try:
-            raw = extract_resp.content[0].text
+            raw = next(b.text for b in extract_resp.content if b.type == "text")
             search_data = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
         except Exception:
-            search_data = {"titles": [candidate_name], "location": "", "industry": "", "skills": []}
+            raise RuntimeError("Could not work out job titles from this profile. Please run the scan again.")
 
-        titles = (search_data.get("titles") or [candidate_name])[:3]
+        titles = (search_data.get("titles") or [])[:3]
+        if not titles:
+            raise RuntimeError("This profile has too little detail to work out job titles. Add a CV and try again.")
         location = search_data.get("location", "")
         skills = (search_data.get("skills") or [])[:3]
         log(f"Searching for: {', '.join(titles)}" + (f" · Skills: {', '.join(skills)}" if skills else ""))
@@ -273,6 +276,7 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
                 score_resp = client.messages.create(
                     model="claude-haiku-5-5",
                     max_tokens=4000,
+                    thinking={"type": "disabled"},
                     system=[{"type": "text",
                               "text": (
                                   "You are a senior recruiter scoring job fit. "
@@ -289,7 +293,7 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
                         f'[{{"index":1,"company":"...","role":"...","salary":"$90k–$110k","fit_score":85,"reason":"one specific sentence on why they fit or gap"}}]'
                     }],
                 )
-                raw = score_resp.content[0].text
+                raw = next(b.text for b in score_resp.content if b.type == "text")
                 scored = json.loads(raw[raw.find("["):raw.rfind("]") + 1])
             except Exception as ex:
                 failed += len(batch)
