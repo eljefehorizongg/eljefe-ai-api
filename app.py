@@ -51,17 +51,6 @@ def _mm_persist(job_id: str) -> None:
     except Exception:
         pass  # in-memory is authoritative while process is alive
 
-_RECRUITER_PHRASES = [
-    "our client", "confidential client", "leading recruitment", "talent acquisition partner",
-    "staffing agency", "placement agency", "executive search firm", "on behalf of our client",
-    "retained search", "our client is", "working with a leading",
-]
-
-def _is_recruiter_posting(title: str, company: str, snippet: str) -> bool:
-    combined = f"{title} {company} {snippet}".lower()
-    return any(p in combined for p in _RECRUITER_PHRASES)
-
-
 def _persist_market_map(job_id: str, results: list, candidate_name: str,
                         candidate_id: str, user_id: str) -> None:
     """Store results to Supabase, fire in-app notification, send email."""
@@ -218,7 +207,8 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
             }],
         )
         try:
-            search_data = json.loads(extract_resp.content[0].text)
+            raw = extract_resp.content[0].text
+            search_data = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
         except Exception:
             search_data = {"titles": [candidate_name], "location": "", "industry": "", "skills": []}
 
@@ -227,175 +217,46 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
         skills = (search_data.get("skills") or [])[:3]
         log(f"Searching for: {', '.join(titles)}" + (f" · Skills: {', '.join(skills)}" if skills else ""))
 
-        raw_jobs = []
-        seen_urls = set()
-        import time as _time
+        from itertools import zip_longest
+        from job_board_client import JobBoardClient, BOARDS_BY_REGION, detect_region
 
-        def _add_job(title: str, url: str, snippet: str, source: str) -> None:
-            if url and url not in seen_urls:
-                seen_urls.add(url)
-                raw_jobs.append({"title": title, "url": url, "snippet": snippet, "source": source})
+        region = detect_region(location)
+        boards = BOARDS_BY_REGION.get(region, BOARDS_BY_REGION["global"])
+        jb = JobBoardClient({"australia": "au-en", "hk": "hk-tzh"}.get(region, "wt-wt"))
 
-        adzuna_id  = os.environ.get("ADZUNA_APP_ID", "")
-        adzuna_key = os.environ.get("ADZUNA_APP_KEY", "")
+        log(f"Searching {', '.join(boards)}. This takes a while.")
+        listings = jb.search_all(
+            keywords=titles[0], location=location, max_per_board=8,
+            boards=boards, region=region, job_title=titles[0],
+        )
+        counts = {}
+        for l in listings:
+            counts[l.board] = counts.get(l.board, 0) + 1
+        log(f"Found {len(listings)} listings: " + ", ".join(f"{b} {counts.get(b, 0)}" for b in boards))
 
-        def _adzuna(keywords: str, loc: str = "", n: int = 10) -> list:
-            """Adzuna Jobs API — official, works from cloud IPs, free tier 250/day."""
-            if not adzuna_id or not adzuna_key:
-                return []
-            try:
-                import requests as _r2
-                # Adzuna country: au for Australia, gb for UK, us for US
-                country = "au"
-                if loc and any(x in loc.lower() for x in ["uk","united kingdom","london","manchester","birmingham","sydney"]):
-                    country = "gb" if any(x in loc.lower() for x in ["uk","united kingdom","london","manchester","birmingham"]) else "au"
-                resp = _r2.get(
-                    f"https://api.adzuna.com/v1/api/jobs/{country}/search/1",
-                    params={"app_id": adzuna_id, "app_key": adzuna_key,
-                            "results_per_page": n, "what": keywords,
-                            "where": loc or "", "sort_by": "date",
-                            "content-type": "application/json"},
-                    timeout=12,
-                )
-                if resp.status_code != 200:
-                    log(f"Adzuna {country}: HTTP {resp.status_code}")
-                    return []
-                items = resp.json().get("results") or []
-                return [{"title": i.get("title", ""),
-                         "url": i.get("redirect_url", ""),
-                         "snippet": (i.get("description") or "")[:300],
-                         "source": "adzuna"} for i in items if i.get("redirect_url")]
-            except Exception as ex:
-                log(f"Adzuna error: {ex}")
-                return []
+        direct = jb.filter_direct_employers(listings)
+        recent = jb.filter_recent(direct, days=60)
+        log(f"{len(direct)} from direct employers, {len(recent)} of them recent.")
+        pool = recent or listings
 
-        def _seek_api(keywords: str, loc: str = "", n: int = 10) -> list:
-            """SEEK search — may be blocked on cloud IPs; used as secondary source."""
-            try:
-                import requests as _r2
-                resp = _r2.get(
-                    "https://www.seek.com.au/api/chalice-search/v4/search",
-                    params={"keywords": keywords, "where": loc or "All Australia",
-                            "pageSize": n, "sortMode": "ListedDate"},
-                    headers={
-                        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                        "Accept": "application/json, text/plain, */*",
-                        "Referer": "https://www.seek.com.au/",
-                        "Accept-Language": "en-AU,en;q=0.9",
-                    },
-                    timeout=10,
-                )
-                if resp.status_code != 200:
-                    log(f"SEEK: HTTP {resp.status_code}")
-                    return []
-                items = resp.json().get("data") or []
-                log(f"SEEK returned {len(items)} listings.")
-                return [{"title": i.get("title", ""),
-                         "url": f"https://www.seek.com.au/job/{i.get('id','')}",
-                         "snippet": i.get("teaser", "")[:300],
-                         "source": "seek"} for i in items if i.get("id")]
-            except Exception as ex:
-                log(f"SEEK error: {ex}")
-                return []
-
-        # Pass 1: Adzuna (primary — works reliably from cloud)
-        if adzuna_id and adzuna_key:
-            log("Searching Adzuna…")
-            for title in titles[:2]:
-                for j in _adzuna(title, location, 10):
-                    _add_job(j["title"], j["url"], j["snippet"], j["source"])
-                _time.sleep(0.3)
-            if skills:
-                for j in _adzuna(f"{titles[0]} {skills[0]}", location, 8):
-                    _add_job(j["title"], j["url"], j["snippet"], j["source"])
-            log(f"Adzuna found {len(raw_jobs)} listings so far.")
-        else:
-            log("No Adzuna API key — add ADZUNA_APP_ID + ADZUNA_APP_KEY in Railway env.")
-
-        # Pass 2: SEEK (secondary — may be blocked on cloud IPs)
-        seek_before = len(raw_jobs)
-        for title in titles[:2]:
-            for j in _seek_api(title, location, 8):
-                _add_job(j["title"], j["url"], j["snippet"], j["source"])
-            _time.sleep(0.3)
-        if skills:
-            for j in _seek_api(f"{titles[0]} {' '.join(skills[:2])}", location, 8):
-                _add_job(j["title"], j["url"], j["snippet"], j["source"])
-        log(f"SEEK added {len(raw_jobs) - seek_before} unique listings.")
-
-        # Pass 3: DDG fallback (Indeed, Jora, etc.)
-        try:
-            from duckduckgo_search import DDGS
-            JOB_BOARD_DOMAINS = ["indeed.com", "jora.com", "adzuna.com", "glassdoor.com", "careers."]
-            with DDGS() as ddgs:
-                skill_hint = skills[0] if skills else ""
-                q = f'{titles[0]} {skill_hint} {location} jobs site:indeed.com OR site:jora.com'
-                ddg_before = len(raw_jobs)
-                for r in ddgs.text(q, max_results=6):
-                    url = r.get("href") or r.get("url", "")
-                    if url and any(x in url for x in JOB_BOARD_DOMAINS):
-                        _add_job(r.get("title", ""), url,
-                                 r.get("body") or r.get("description", ""), "web")
-                log(f"DDG added {len(raw_jobs) - ddg_before} listings.")
-        except Exception as ex:
-            log(f"DDG fallback: {ex}")
-
-        log(f"Found {len(raw_jobs)} raw listings from search.")
-        filtered = [j for j in raw_jobs if not _is_recruiter_posting(j["title"], "", j["snippet"])]
-        log(f"{len(filtered)} after recruiter filter. Reading job ads…")
-
-        # If the recruiter filter removed everything, fall back to raw results so we always have something to score
-        if not filtered and raw_jobs:
-            log("All results flagged as agency — using raw results, Claude will filter.")
-            filtered = raw_jobs[:10]
-
-        if not filtered:
+        if not pool:
             _mm_jobs[job_id].update({"status": "done", "results": []})
-            log("No listings found — DuckDuckGo may be rate-limiting. Try again in a few minutes.")
+            log("No listings found. The job sites may be blocking the server.")
             _mm_persist(job_id)
             _persist_market_map(job_id, [], candidate_name, candidate_id, user_id)
             return
 
-        # Fetch full JD from each job ad page — same approach as El Jefe Pro
-        import requests as _req
-        from bs4 import BeautifulSoup as _BS
+        # take from each board in turn so one board cannot fill every scoring slot
+        by_board = {}
+        for l in pool:
+            by_board.setdefault(l.board, []).append(l)
+        mixed = [l for row in zip_longest(*by_board.values()) for l in row if l]
 
-        def _fetch_jd(url: str) -> str:
-            try:
-                resp = _req.get(url, timeout=8, headers={
-                    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-                })
-                if resp.status_code != 200:
-                    return ""
-                soup = _BS(resp.text, "lxml")
-                for tag in soup(["script", "style", "nav", "header", "footer", "aside"]):
-                    tag.decompose()
-                # Try common job description containers
-                for sel in [
-                    "[data-automation='jobDescription']",  # SEEK
-                    ".jobsearch-jobDescriptionText",        # Indeed
-                    "[class*='jobDescription']",
-                    "[class*='job-description']",
-                    "[id*='job-description']",
-                    "article", "main",
-                ]:
-                    el = soup.select_one(sel)
-                    if el:
-                        text = el.get_text(separator="\n", strip=True)
-                        if len(text) > 200:
-                            return text[:3000]
-                return soup.get_text(separator="\n", strip=True)[:2000]
-            except Exception:
-                return ""
-
-        # Fetch JDs for top 15 listings (cap to keep scan time reasonable)
-        candidates_to_score = filtered[:15]
-        for i, j in enumerate(candidates_to_score):
-            jd = _fetch_jd(j["url"])
-            j["jd"] = jd if jd else j["snippet"]
-            if (i + 1) % 3 == 0:
-                log(f"Read {i + 1}/{len(candidates_to_score)} job ads…")
-            _time.sleep(0.3)
+        candidates_to_score = [
+            {"title": f"{l.title} at {l.company}", "url": l.url,
+             "jd": l.description or l.title, "source": l.board.lower()}
+            for l in mixed[:15]
+        ]
 
         log("Scoring against candidate profile…")
 
@@ -425,8 +286,10 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
         )
 
         try:
-            scored = json.loads(score_resp.content[0].text)
+            raw = score_resp.content[0].text
+            scored = json.loads(raw[raw.find("["):raw.rfind("]") + 1])
         except Exception:
+            log("Could not read the scoring reply.")
             scored = []
 
         results = []
