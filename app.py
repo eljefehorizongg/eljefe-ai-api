@@ -252,63 +252,70 @@ def _run_market_map(job_id: str, cv_text: str, candidate_name: str,
             by_board.setdefault(l.board, []).append(l)
         mixed = [l for row in zip_longest(*by_board.values()) for l in row if l]
 
-        candidates_to_score = [
+        jobs = [
             {"title": f"{l.title} at {l.company}", "url": l.url,
              "jd": l.description or l.title, "source": l.board.lower()}
-            for l in mixed[:15]
+            for l in mixed
         ]
 
-        log("Scoring against candidate profile…")
-
-        jobs_text = "\n\n".join(
-            f"JOB {i+1}:\nTitle: {j['title']}\nURL: {j['url']}\nJob Description:\n{j['jd'][:1500]}"
-            for i, j in enumerate(candidates_to_score)
-        )
-
-        score_resp = client.messages.create(
-            model="claude-haiku-5-5",
-            max_tokens=2000,
-            system=[{"type": "text",
-                      "text": (
-                          "You are a senior recruiter scoring job fit. "
-                          "You read the full job description and the candidate's CV and assess genuine fit.\n\n"
-                          f"Candidate CV:\n\n{cv_text[:4000]}"
-                      ),
-                      "cache_control": {"type": "ephemeral"}}],
-            messages=[{"role": "user", "content":
-                f'Read each job description carefully and score how well this candidate fits (0-100). '
-                f'Extract the hiring company name, a clean role title, and salary band (e.g. "$90k–$110k", "$120k + super", "Competitive", or null if not stated) from each JD. '
-                f'If a listing is clearly a recruitment agency posting (not a direct employer), set fit_score to 0.\n\n'
-                f'{jobs_text}\n\n'
-                f'Respond ONLY as JSON array: '
-                f'[{{"index":1,"company":"...","role":"...","salary":"$90k–$110k","fit_score":85,"reason":"one specific sentence on why they fit or gap"}}]'
-            }],
-        )
-
-        try:
-            raw = score_resp.content[0].text
-            scored = json.loads(raw[raw.find("["):raw.rfind("]") + 1])
-        except Exception:
-            log("Could not read the scoring reply.")
-            scored = []
+        log(f"Scoring {len(jobs)} roles against candidate profile…")
 
         results = []
-        for s in scored:
-            idx = s.get("index", 0) - 1
-            if 0 <= idx < len(candidates_to_score):
-                j = candidates_to_score[idx]
-                results.append({
-                    "company": s.get("company", ""),
-                    "role": s.get("role") or j["title"],
-                    "fit_score": s.get("fit_score", 0),
-                    "reason": s.get("reason", ""),
-                    "salary": s.get("salary") or None,
-                    "url": j["url"],
-                    "source": j["source"],
-                })
+        batch_size = 15
+        failed = 0
+        for start in range(0, len(jobs), batch_size):
+            batch = jobs[start:start + batch_size]
+            jobs_text = "\n\n".join(
+                f"JOB {i+1}:\nTitle: {j['title']}\nURL: {j['url']}\nJob Description:\n{j['jd'][:1500]}"
+                for i, j in enumerate(batch)
+            )
+            try:
+                score_resp = client.messages.create(
+                    model="claude-haiku-5-5",
+                    max_tokens=4000,
+                    system=[{"type": "text",
+                              "text": (
+                                  "You are a senior recruiter scoring job fit. "
+                                  "You read the full job description and the candidate's CV and assess genuine fit.\n\n"
+                                  f"Candidate CV:\n\n{cv_text[:4000]}"
+                              ),
+                              "cache_control": {"type": "ephemeral"}}],
+                    messages=[{"role": "user", "content":
+                        f'Read each job description carefully and score how well this candidate fits (0-100). '
+                        f'Extract the hiring company name, a clean role title, and salary band (e.g. "$90k–$110k", "$120k + super", "Competitive", or null if not stated) from each JD. '
+                        f'If a listing is clearly a recruitment agency posting (not a direct employer), set fit_score to 0.\n\n'
+                        f'{jobs_text}\n\n'
+                        f'Respond ONLY as JSON array: '
+                        f'[{{"index":1,"company":"...","role":"...","salary":"$90k–$110k","fit_score":85,"reason":"one specific sentence on why they fit or gap"}}]'
+                    }],
+                )
+                raw = score_resp.content[0].text
+                scored = json.loads(raw[raw.find("["):raw.rfind("]") + 1])
+            except Exception as ex:
+                failed += len(batch)
+                log(f"Could not score {len(batch)} roles: {ex}")
+                continue
+
+            for s in scored:
+                idx = s.get("index", 0) - 1
+                if 0 <= idx < len(batch):
+                    j = batch[idx]
+                    results.append({
+                        "company": s.get("company", ""),
+                        "role": s.get("role") or j["title"],
+                        "fit_score": s.get("fit_score", 0),
+                        "reason": s.get("reason", ""),
+                        "salary": s.get("salary") or None,
+                        "url": j["url"],
+                        "source": j["source"],
+                    })
+            log(f"Scored {min(start + batch_size, len(jobs))}/{len(jobs)} roles…")
+
+        if failed == len(jobs):
+            raise RuntimeError("Scoring failed for every role. Please run the scan again.")
 
         results.sort(key=lambda x: x["fit_score"], reverse=True)
-        final = [r for r in results if r["fit_score"] > 0][:10]
+        final = [r for r in results if r["fit_score"] > 0]
         _mm_jobs[job_id].update({"status": "done", "results": final})
         log(f"Done — {len(final)} roles ranked.")
         _mm_persist(job_id)  # ensure final state is in Supabase before notification
