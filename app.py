@@ -451,6 +451,18 @@ def get_user(req) -> str:
         raise ValueError(f"Auth failed: {e}")
 
 
+def _owns_candidate(row, user_id) -> bool:
+    """A candidate belongs to a user directly, or through a project that user owns."""
+    if not row:
+        return False
+    if row.get("user_id") == user_id:
+        return True
+    if row.get("project_id"):
+        proj = supabase.table("projects").select("id").eq("id", row["project_id"]).eq("user_id", user_id).execute()
+        return bool(proj.data)
+    return False
+
+
 def deduct_credit(user_id: str, action: str = "screen") -> bool:
     cost = CREDIT_COSTS.get(action, 1)
     profile = supabase.table("profiles").select("credits").eq("id", user_id).single().execute()
@@ -2701,8 +2713,11 @@ def start_market_map(candidate_id):
     if current < cost:
         return jsonify({"error": "Insufficient credits"}), 402
 
-    cand = supabase.table("candidates").select("name, cv_text, assessment, gap_note, skills, source, linkedin_url").eq("id", candidate_id).single().execute()
-    if not cand.data:
+    try:
+        cand = supabase.table("candidates").select("name, cv_text, assessment, gap_note, skills, source, linkedin_url, user_id, project_id").eq("id", candidate_id).single().execute()
+    except Exception:
+        return jsonify({"error": "Candidate not found"}), 404
+    if not cand.data or not _owns_candidate(cand.data, user_id):
         return jsonify({"error": "Candidate not found"}), 404
 
     cv_text = (cand.data.get("cv_text") or "").strip()
@@ -2730,7 +2745,7 @@ def start_market_map(candidate_id):
     from datetime import datetime, timezone
     job_id = str(uuid.uuid4())
     _mm_jobs[job_id] = {
-        "status": "running", "log": [], "results": [],
+        "status": "running", "log": [], "results": [], "user_id": user_id,
     }
     # Persist the initial running state to Supabase immediately
     try:
@@ -2756,15 +2771,18 @@ def start_market_map(candidate_id):
 
 @app.route("/api/market-map/<job_id>", methods=["GET"])
 def poll_market_map(job_id):
+    user_id = get_user(request)
     # Fast path: check in-memory store first
     job = _mm_jobs.get(job_id)
     if job:
+        if job.get("user_id") != user_id:
+            return jsonify({"error": "Job not found"}), 404
         return jsonify({"status": job["status"], "log": job["log"],
                         "results": job.get("results", []), "error": job.get("error")})
     # Fallback: query Supabase (survives Railway restarts)
     try:
         row = supabase.table("market_map_jobs").select("status,log,results,error")\
-            .eq("id", job_id).single().execute()
+            .eq("id", job_id).eq("user_id", user_id).single().execute()
         if row.data:
             return jsonify({
                 "status": row.data.get("status", "error"),
@@ -2885,7 +2903,7 @@ def draft_market_email(job_id):
         return jsonify({"error": "Unauthorized"}), 401
 
     job = _mm_jobs.get(job_id)
-    if not job:
+    if not job or job.get("user_id") != user_id:
         return jsonify({"error": "Job not found"}), 404
 
     body = request.json or {}
