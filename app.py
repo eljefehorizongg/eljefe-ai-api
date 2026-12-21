@@ -2106,6 +2106,23 @@ def get_subscription():
     return jsonify(profile.data)
 
 
+@app.route("/api/subscriptions/portal", methods=["POST"])
+def subscription_portal():
+    """Stripe's own page where a subscriber can cancel, change card or see invoices."""
+    user_id = get_user(request)
+    row = supabase.table("profiles").select("stripe_customer_id").eq("id", user_id).single().execute()
+    customer = (row.data or {}).get("stripe_customer_id")
+    if not customer:
+        return jsonify({"error": "You have no subscription to manage yet."}), 400
+    try:
+        session = stripe.billing_portal.Session.create(
+            customer=customer, return_url=f"{os.getenv('FRONTEND_URL')}/settings")
+    except Exception as exc:
+        app.logger.error(f"billing portal error: {exc}", exc_info=True)
+        return jsonify({"error": "Could not open the subscription page. Please email support@eljefe.tech."}), 502
+    return jsonify({"url": session.url})
+
+
 @app.route("/api/subscriptions/checkout", methods=["POST"])
 def create_subscription_checkout():
     user_id = get_user(request)
