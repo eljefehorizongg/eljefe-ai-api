@@ -481,6 +481,61 @@ def _score_pool_for_project(user_id, project_id, jd_text, hiring_manager_notes="
 
 # --- Projects ---
 
+def _is_closed(project):
+    """A project is closed only when status says so. Older rows (null status) count as open."""
+    return ((project or {}).get("status") or "open") == "closed"
+
+
+@app.route("/api/projects/<project_id>/close", methods=["POST"])
+def close_project(project_id):
+    user_id = get_user(request)
+    data = request.json or {}
+    outcome = data.get("outcome")
+    if outcome not in ("filled_us", "filled_elsewhere", "cancelled"):
+        return jsonify({"error": "Invalid outcome"}), 400
+    owned = supabase.table("projects").select("id").eq("id", project_id).eq("user_id", user_id).execute()
+    if not owned.data:
+        return jsonify({"error": "Not found"}), 404
+
+    from datetime import datetime as _dt, timezone as _tz
+    row = {
+        "status": "closed",
+        "closed_at": _dt.now(_tz.utc).isoformat(),
+        "closed_outcome": outcome,
+        "closed_note": ((data.get("note") or "").strip()[:500]) or None,
+        "closed_candidate_id": None,
+        "closed_candidate_name": None,
+    }
+    cid = data.get("candidate_id")
+    if outcome == "filled_us" and cid:
+        cand = supabase.table("candidates").select("id, name")\
+            .eq("id", cid).eq("project_id", project_id).eq("user_id", user_id).execute()
+        if cand.data:
+            row["closed_candidate_id"] = str(cand.data[0]["id"])
+            row["closed_candidate_name"] = cand.data[0].get("name")
+    try:
+        res = supabase.table("projects").update(row).eq("id", project_id).eq("user_id", user_id).execute()
+    except Exception as exc:
+        print(f"[projects] close failed (has the closing SQL been run?): {exc}")
+        return jsonify({"error": "Closing projects needs a one-off database update. Run the closing SQL in Supabase."}), 500
+    return jsonify(res.data[0])
+
+
+@app.route("/api/projects/<project_id>/reopen", methods=["POST"])
+def reopen_project(project_id):
+    user_id = get_user(request)
+    row = {"status": "open", "closed_at": None, "closed_outcome": None, "closed_note": None,
+           "closed_candidate_id": None, "closed_candidate_name": None}
+    try:
+        res = supabase.table("projects").update(row).eq("id", project_id).eq("user_id", user_id).execute()
+    except Exception as exc:
+        print(f"[projects] reopen failed: {exc}")
+        return jsonify({"error": "Could not reopen the project."}), 500
+    if not res.data:
+        return jsonify({"error": "Not found"}), 404
+    return jsonify(res.data[0])
+
+
 @app.route("/api/projects", methods=["GET"])
 def list_projects():
     user_id = get_user(request)
@@ -651,13 +706,14 @@ def who_to_call():
 
     # --- Re-engage: A/B, never contacted, screened 60+ days ago ---
     re_raw = supabase.table("candidates")\
-        .select("id, name, score, grade, project_id, created_at, projects(title)")\
+        .select("id, name, score, grade, project_id, created_at, projects(*)")\
         .eq("user_id", user_id).in_("grade", ["A", "B"])\
         .is_("contacted_at", "null").lt("created_at", sixty_days_ago)\
         .order("score", desc=True).limit(15).execute()
     seen = set()
     for c in (re_raw.data or []):
         if len(result["re_engage"]) >= 4: break
+        if _is_closed(c.get("projects")): continue
         key = c["name"].lower().strip()
         if key in seen: continue
         seen.add(key)
@@ -679,7 +735,7 @@ def who_to_call():
     cids = list({e["candidate_id"] for e in (hm_events.data or []) if e.get("candidate_id")})
     if cids:
         fu_cands = supabase.table("candidates")\
-            .select("id, name, score, grade, project_id, contacted_at, projects(title)")\
+            .select("id, name, score, grade, project_id, contacted_at, projects(*)")\
             .in_("id", cids[:20]).execute()
         cand_map = {c["id"]: c for c in (fu_cands.data or [])}
         seen_fu = set()
@@ -687,7 +743,7 @@ def who_to_call():
             if len(result["follow_up"]) >= 4: break
             cid = ev.get("candidate_id")
             cand = cand_map.get(cid)
-            if not cand or cand["name"].lower() in seen_fu: continue
+            if not cand or cand["name"].lower() in seen_fu or _is_closed(cand.get("projects")): continue
             seen_fu.add(cand["name"].lower())
             ev_at = datetime.fromisoformat(ev["created_at"].replace("Z", "+00:00"))
             ca = cand.get("contacted_at")
@@ -1458,9 +1514,9 @@ def screen_talent_pool_entry(entry_id, project_id):
 @app.route("/api/cv-inbox/route", methods=["POST"])
 def cv_inbox_route():
     user_id = get_user(request)
-    projects_res = supabase.table("projects").select("id, title, jd_text")\
+    projects_res = supabase.table("projects").select("*")\
         .eq("user_id", user_id).execute()
-    projects = [p for p in (projects_res.data or []) if p.get("jd_text")]
+    projects = [p for p in (projects_res.data or []) if p.get("jd_text") and not _is_closed(p)]
     if not projects:
         return jsonify({"results": [], "error": "No jobs found"}), 200
     files = request.files.getlist("cv_files")
@@ -2332,7 +2388,16 @@ def get_share(token):
         return jsonify({"error": "Link expired"}), 410
 
     project_id = share.data["project_id"]
-    proj = supabase.table("projects").select("title, company_name, disclose_company").eq("id", project_id).single().execute()
+    proj = supabase.table("projects").select("*").eq("id", project_id).single().execute()
+
+    if proj.data and _is_closed(proj.data):
+        return jsonify({
+            "title": proj.data.get("title", "Role"),
+            "company": proj.data.get("company_name") if proj.data.get("disclose_company") else None,
+            "expires_at": share.data["expires_at"],
+            "closed": True,
+            "candidates": [],
+        })
 
     try:
         candidates = supabase.table("candidates")\
