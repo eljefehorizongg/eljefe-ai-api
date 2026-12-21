@@ -7,6 +7,7 @@ from flask import Flask, request, jsonify
 from flask_cors import CORS
 from dotenv import load_dotenv
 from supabase import create_client, Client
+import cv_renderer
 import threading
 from screening import screen_cv, generate_pitch, extract_text_from_file, extract_contacts_and_strip_pii, extract_profile
 
@@ -1674,32 +1675,20 @@ def screen_page():
         return jsonify({"error": str(e)}), 500
 
 
-FORMAT_CV_SCHEMA = """{
-  "name": "Full name (or 'Candidate A' for sell-in)",
-  "position": "Current or most recent job title",
-  "location": "City only",
-  "availability": "Notice period or availability; empty string if not stated",
-  "pitch_bullets": [
-    "Bullet 1 — most impressive credential/achievement specific to the role",
-    "Bullet 2 — key achievement with numbers or scope",
-    "Bullet 3 — direct role-fit or domain expertise"
-  ],
-  "experience": [
-    {
-      "company": "Employer name (or generic descriptor for sell-in)",
-      "dates": "Overall span e.g. Jan 2019 - Present",
-      "roles": [
-        {"title": "Job title", "dates": "Mon YYYY - Mon YYYY", "bullets": ["Achievement..."]}
-      ]
-    }
-  ],
-  "education": [
-    {"qualification": "Degree name", "institution": "University (empty string for sell-in)", "dates": "YYYY - YYYY"}
-  ],
-  "languages": ["Language (Level)"],
-  "certifications": ["Certification name"],
-  "competencies": ["skill area"]
-}"""
+FORMAT_MODEL = os.getenv("FORMAT_MODEL", "").strip() or "claude-opus-4-7"
+
+
+def _call_with_retry(fn, waits=(3, 8, 15)):
+    """Retry a Claude call when the API is rate-limited or overloaded."""
+    import time as _time
+    for attempt in range(len(waits) + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            if getattr(exc, "status_code", None) in (429, 529) and attempt < len(waits):
+                _time.sleep(waits[attempt])
+            else:
+                raise
 
 
 @app.route("/api/candidates/<candidate_id>/format-cv", methods=["POST"])
@@ -1741,99 +1730,68 @@ def format_cv(candidate_id):
             template_text = tmpl.data[0]["content"]
             break
 
-    # Fetch branding images
-    header_image = None
-    footer_image = None
-    for img_type in ("cv_header_image", "cv_footer_image"):
-        img_row = supabase.table("user_templates")\
-            .select("content")\
-            .eq("user_id", user_id)\
-            .eq("template_type", img_type)\
-            .limit(1).execute()
-        if img_row.data and img_row.data[0].get("content"):
-            if img_type == "cv_header_image":
-                header_image = img_row.data[0]["content"]
-            else:
-                footer_image = img_row.data[0]["content"]
-
-    anonymise = (mode == "sellin")
-
-    system = (
-        "You are an expert recruiter reformatting a candidate CV into a structured JSON for client presentation.\n\n"
-        "RULES:\n"
-        "• Use ONLY information in the CV. Never invent employers, dates, numbers or skills.\n"
-        "• Remove ALL contact details: no email, phone, address, LinkedIn/GitHub URLs, photo, DOB, nationality, ID numbers.\n"
-        "• Experience in reverse-chronological order. Use 'Present' for current roles.\n"
-        "• Group all roles at the same employer into ONE experience entry, roles newest-first.\n"
-        "• Tighten bullets: strong action verbs, past tense for past roles, present tense for current role.\n"
-        "• Do NOT add any fact, number, tool or achievement not stated in the CV.\n"
-        "• NEVER claim language fluency beyond what the CV states (fluent ≠ native).\n"
-        "• competencies: 5–10 short skill areas, most relevant first; deduplicate.\n"
-        "• Omit sections with no content (empty list).\n"
-        "• availability: set ONLY if the CV explicitly states a notice period or start date (e.g. '1 month notice', 'immediately available'). Otherwise MUST be empty string \"\". Never copy location into this field.\n"
-    )
-
-    if anonymise:
+    anonymise_mode = (mode == "sellin")
+    system = cv_renderer.build_system_prompt(jd_text, bool(data.get("polish", False)), template_text or "")
+    if anonymise_mode:
         system += (
-            "\nANONYMISATION (sell-in mode):\n"
-            "• Set name to 'Candidate A'.\n"
-            "• In experience entries, replace company names with generic descriptors "
-            "(e.g. 'Global Investment Bank', 'Big 4 Consulting Firm', 'Leading Technology Company', "
-            "'International Professional Services Firm', 'ASX-Listed Financial Services Group').\n"
-            "• Set all education institution fields to empty string.\n"
-            "• EXCEPTION: In pitch_bullets you MAY name specific employers where it strongly sells "
-            "the candidate (e.g. 'P&L ownership at Goldman Sachs').\n"
-        )
-
-    if jd_text:
-        system += (
-            "\nPITCH BULLETS — 3 bullets tailored to the job description:\n"
-            "• Reference concrete, specific achievements or credentials from the CV.\n"
-            "• Tailor every bullet explicitly to the JD requirements.\n"
-            "• Lead with the most impressive fact (years, scope, numbers, outcomes).\n"
-            "• 1–2 sentences each. Cover: domain expertise, a key achievement, direct role-fit.\n"
-            "• NEVER claim a JD requirement the CV doesn't evidence.\n"
-            f"\nJOB DESCRIPTION:\n{jd_text[:2000]}\n"
-        )
-    else:
-        system += (
-            "\nPITCH BULLETS: No JD supplied — write 3 bullets selling the candidate's strongest "
-            "credentials in general (domain expertise, key achievement, certifications/languages).\n"
-        )
-
-    if template_text:
-        system += (
-            "\nAGENCY TEMPLATE (for reference on section structure/wording style — "
-            "follow the spirit of this template in how you write the experience bullets and section content):\n"
-            + template_text[:2000] + "\n"
+            "\n\nSELL-IN (blind CV for a client):\n"
+            "• For every employer, company_descriptor must describe it generically (sector and standing, "
+            "e.g. 'Global Investment Bank') WITHOUT containing the employer's name.\n"
+            "• Never use the candidate's name in any bullet or summary; write 'the candidate' or leave the subject out.\n"
         )
 
     try:
-        import anthropic as _anthropic, json as _json, re as _re
-        _client = _anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
-        response = _client.messages.create(
-            model="claude-opus-4-7",
-            max_tokens=6000,
-            system=system,
+        import anthropic as _anthropic
+        client = _anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
+        response = _call_with_retry(lambda: client.messages.create(
+            model=FORMAT_MODEL,
+            max_tokens=8000,
+            system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
             messages=[{"role": "user", "content": (
-                f"Format this CV and return ONLY valid JSON matching this exact schema:\n{FORMAT_CV_SCHEMA}\n\nCV:\n{cv_text}"
+                f"CANDIDATE CV:\n{cv_text}\n\nReturn ONLY valid JSON with this exact shape:\n{cv_renderer.SCHEMA}"
             )}],
-        )
-        text = response.content[0].text.strip()
-        match = _re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
-        if match:
-            text = match.group(1).strip()
-        cv_data = _json.loads(text)
+        ))
+        text = next(b.text for b in response.content if b.type == "text")
+        cv_data = cv_renderer.parse_json(text)
+        if not isinstance(cv_data, dict):
+            raise ValueError("The model did not return a CV object")
+        cv_data = cv_renderer.scrub_contacts(cv_data)
+        if anonymise_mode:
+            ref = str(candidate_id).replace("-", "")[:5].upper()
+            cv_data = cv_renderer.anonymise(cv_data, ref, c.get("name") or "")
         return jsonify({
             "cv_data": cv_data,
             "pitch_bullets": cv_data.get("pitch_bullets") or [],
             "used_template": bool(template_text),
-            "header_image": header_image,
-            "footer_image": footer_image,
         })
     except Exception as exc:
         app.logger.error(f"format-cv error: {exc}", exc_info=True)
-        return jsonify({"error": str(exc)}), 500
+        return jsonify({"error": "Could not format this CV. Please try again."}), 500
+
+
+@app.route("/api/cv/render", methods=["POST"])
+def render_cv_pdf():
+    """Build the branded PDF from a (recruiter-reviewed) formatted CV. Returns {pdf: base64, filename}."""
+    import base64 as _b64, io as _io, json as _json, re as _re
+    user_id = get_user(request)
+    cv = (request.json or {}).get("cv")
+    if not isinstance(cv, dict) or len(_json.dumps(cv)) > 200_000:
+        return jsonify({"error": "A formatted CV is required."}), 400
+
+    images = {}
+    for t in ("cv_header_image", "cv_footer_image"):
+        row = supabase.table("user_templates").select("content") \
+            .eq("user_id", user_id).eq("template_type", t).limit(1).execute()
+        images[t] = cv_renderer.decode_image(row.data[0].get("content")) if row.data else None
+
+    try:
+        buf = _io.BytesIO()
+        cv_renderer.render_pdf(cv, buf, images["cv_header_image"], images["cv_footer_image"])
+        stem = _re.sub(r"[^\w]+", "_", str(cv.get("name") or "Candidate")).strip("_") or "Candidate"
+        return jsonify({"pdf": _b64.b64encode(buf.getvalue()).decode("ascii"), "filename": f"{stem}_CV.pdf"})
+    except Exception as exc:
+        app.logger.error(f"render-cv error: {exc}", exc_info=True)
+        return jsonify({"error": "Could not build the PDF."}), 500
 
 
 @app.route("/api/candidates/<candidate_id>/pitch", methods=["POST"])
