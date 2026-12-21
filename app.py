@@ -2707,6 +2707,28 @@ def public_market_map(token):
     })
 
 
+def _draft_outreach_email(user_id: str, candidate_name: str, cv_text: str, target: dict) -> str:
+    template_text = ""
+    try:
+        tmpl = supabase.table("user_templates").select("body").eq("user_id", user_id).eq("template_type", "email_outreach").single().execute()
+        if tmpl.data:
+            template_text = f"\n\nStyle guide (match this voice and tone):\n{tmpl.data['body']}"
+    except Exception:
+        pass
+
+    import anthropic as _ant
+    client = _ant.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY"))
+    resp = client.messages.create(
+        model="claude-haiku-4-5",
+        max_tokens=400,
+        system=f"You are a recruiter writing a brief outreach email to a hiring manager about placing a candidate.{template_text}",
+        messages=[{"role": "user", "content":
+            f"Write a short recruiter outreach email (4-6 sentences, no subject line).\n\nCandidate: {candidate_name}\nTarget role: {target['role']} at {target['company']}\nWhy they fit: {target.get('reason', '')}\n\nCV excerpt:\n{(cv_text or '')[:800]}"
+        }],
+    )
+    return resp.content[0].text
+
+
 @app.route("/api/market-map/<job_id>/draft-email", methods=["POST"])
 def draft_market_email(job_id):
     try:
@@ -2728,25 +2750,37 @@ def draft_market_email(job_id):
     cv_text = job.get("cv_text", "")
     candidate_name = job.get("candidate_name", "the candidate")
 
-    template_text = ""
-    try:
-        tmpl = supabase.table("user_templates").select("body").eq("user_id", user_id).eq("template_type", "email_outreach").single().execute()
-        if tmpl.data:
-            template_text = f"\n\nStyle guide (match this voice and tone):\n{tmpl.data['body']}"
-    except Exception:
-        pass
+    return jsonify({"email": _draft_outreach_email(user_id, candidate_name, cv_text, target)})
 
-    import anthropic as _ant
-    client = _ant.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY"))
-    resp = client.messages.create(
-        model="claude-haiku-4-5",
-        max_tokens=400,
-        system=f"You are a recruiter writing a brief outreach email to a hiring manager about placing a candidate.{template_text}",
-        messages=[{"role": "user", "content":
-            f"Write a short recruiter outreach email (4-6 sentences, no subject line).\n\nCandidate: {candidate_name}\nTarget role: {target['role']} at {target['company']}\nWhy they fit: {target.get('reason', '')}\n\nCV excerpt:\n{cv_text[:800]}"
-        }],
-    )
-    return jsonify({"email": resp.content[0].text})
+
+@app.route("/api/candidates/<candidate_id>/market-map/draft-email", methods=["POST"])
+def draft_market_email_for_candidate(candidate_id):
+    """Draft an outreach email for one role in the candidate's saved market map."""
+    try:
+        user_id = get_user(request)
+    except ValueError:
+        return jsonify({"error": "Unauthorized"}), 401
+    rows = supabase.table("candidates").select("name, cv_text, market_map_results, user_id, project_id").eq("id", candidate_id).execute()
+    c = rows.data[0] if rows.data else None
+    if not c:
+        return jsonify({"error": "Not found"}), 404
+    if c.get("user_id") != user_id:
+        owned = False
+        if c.get("project_id"):
+            proj = supabase.table("projects").select("id").eq("id", c["project_id"]).eq("user_id", user_id).execute()
+            owned = bool(proj.data)
+        if not owned:
+            return jsonify({"error": "Not found"}), 404
+    results = c.get("market_map_results") or []
+    idx = (request.json or {}).get("job_index", 0)
+    if not isinstance(idx, int) or idx < 0 or idx >= len(results):
+        return jsonify({"error": "Invalid job index"}), 400
+    try:
+        email = _draft_outreach_email(user_id, c.get("name") or "the candidate", c.get("cv_text") or "", results[idx])
+    except Exception as exc:
+        app.logger.error(f"draft-email error: {exc}", exc_info=True)
+        return jsonify({"error": "Could not draft the email."}), 500
+    return jsonify({"email": email})
 
 
 if __name__ == "__main__":
