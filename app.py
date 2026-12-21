@@ -470,9 +470,8 @@ def _account_type(user_id: str) -> str:
     return chosen
 
 
-# Format CV and Market Map belong to the monthly plans. Accounts without one get a few free tries of each.
-FREE_TRIES = 3
-_FEATURE_COLUMN = {"format_cv": "free_cv_uses", "market_map": "free_mm_uses"}
+# Format CV and Market Map belong to the monthly plans. The free credits given at sign-up work on them,
+# but an account that has paid for credits (or had a plan that ended) needs a monthly plan to keep using them.
 _FEATURE_NAME = {"format_cv": "Format CV", "market_map": "Market Map"}
 
 
@@ -484,40 +483,28 @@ def _has_plan(user_id: str) -> bool:
     return (row.data or {}).get("subscription_status") in ("active", "trialing")
 
 
-def _feature_uses(user_id: str, feature: str):
-    """How many free tries this account has used, or None when the counter column does not exist yet."""
-    col = _FEATURE_COLUMN[feature]
+def _has_paid_before(user_id: str) -> bool:
     try:
-        row = supabase.table("profiles").select(col).eq("id", user_id).single().execute()
+        r = supabase.table("credit_transactions").select("id").eq("user_id", user_id)\
+            .in_("type", ["purchase", "subscription"]).limit(1).execute()
+        return bool(r.data)
     except Exception:
-        return None
-    return int((row.data or {}).get(col) or 0)
+        return False   # cannot tell: stay open rather than lock someone out
+
+
+def _features_locked(user_id: str) -> bool:
+    """True when this account must be on a monthly plan to use Format CV and Market Map."""
+    return not _has_plan(user_id) and _has_paid_before(user_id)
 
 
 def _plan_gate(user_id: str, feature: str):
     """None when the account may use the feature, else a ready 403 response asking for a monthly plan."""
-    if _has_plan(user_id):
-        return None
-    uses = _feature_uses(user_id, feature)
-    if uses is None or uses < FREE_TRIES:   # no counter column yet: stay open rather than lock everyone out
+    if not _features_locked(user_id):
         return None
     return jsonify({
-        "error": f"{_FEATURE_NAME[feature]} is part of the monthly plans. Upgrade to a monthly plan to keep using it.",
+        "error": f"{_FEATURE_NAME[feature]} is part of the monthly plans. Upgrade to a monthly plan to use it.",
         "code": "plan_required", "feature": feature,
     }), 403
-
-
-def _note_feature_use(user_id: str, feature: str):
-    """Count one free try. Accounts on a plan are not counted."""
-    if _has_plan(user_id):
-        return
-    uses = _feature_uses(user_id, feature)
-    if uses is None:
-        return
-    try:
-        supabase.table("profiles").update({_FEATURE_COLUMN[feature]: uses + 1}).eq("id", user_id).execute()
-    except Exception:
-        pass
 
 
 def get_user(req) -> str:
@@ -2038,7 +2025,6 @@ def format_cv(candidate_id):
         if anonymise_mode:
             ref = str(candidate_id).replace("-", "")[:5].upper()
             cv_data = cv_renderer.anonymise(cv_data, ref, c.get("name") or "")
-        _note_feature_use(user_id, "format_cv")
         return jsonify({
             "cv_data": cv_data,
             "pitch_bullets": cv_data.get("pitch_bullets") or [],
@@ -2107,12 +2093,7 @@ def get_credits():
     data = dict(profile.data or {})
     data["account_type"] = _account_type(user_id)
     data["has_plan"] = data.get("subscription_status") in ("active", "trialing")
-    if not data["has_plan"]:
-        left = {}
-        for feat in ("format_cv", "market_map"):
-            used = _feature_uses(user_id, feat)
-            left[feat] = FREE_TRIES if used is None else max(0, FREE_TRIES - used)
-        data["free_tries_left"] = left
+    data["plan_features_locked"] = _features_locked(user_id)
     return jsonify(data)
 
 
@@ -2845,7 +2826,6 @@ def start_market_map(candidate_id):
     linkedin_url = (cand.data.get("linkedin_url") or body.get("linkedin_url") or "").strip()
 
     supabase.table("profiles").update({"credits": current - cost}).eq("id", user_id).execute()
-    _note_feature_use(user_id, "market_map")
 
     from datetime import datetime, timezone
     job_id = str(uuid.uuid4())

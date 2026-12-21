@@ -1,8 +1,3 @@
--- Format CV and Market Map are part of the monthly plans. Accounts without a plan get 3 free tries of each.
--- These two counters track the tries used. Safe to run more than once.
-alter table profiles add column if not exists free_cv_uses integer not null default 0;
-alter table profiles add column if not exists free_mm_uses integer not null default 0;
-
--- Undo:
--- alter table profiles drop column if exists free_cv_uses;
--- alter table profiles drop column if exists free_mm_uses;
+-- NOT NEEDED. Do not run this.
+-- Format CV and Market Map are locked by checking credit_transactions (an account that bought credits
+-- or had a plan needs a monthly plan), so no new columns are required.
