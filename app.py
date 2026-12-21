@@ -108,11 +108,13 @@ def _persist_market_map(job_id: str, results: list, candidate_name: str,
     # 3. Email via Resend
     resend_key = os.environ.get("RESEND_API_KEY", "")
     if not resend_key:
+        print("Email skipped: RESEND_API_KEY is not set on this server", flush=True)
         return
     try:
         user_resp = supabase.auth.admin.get_user_by_id(user_id)
         user_email = user_resp.user.email if user_resp and user_resp.user else None
         if not user_email:
+            print("Email skipped: no email address found for this user", flush=True)
             return
 
         # Try to get/create a share token for a nicer link
