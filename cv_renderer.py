@@ -296,13 +296,14 @@ def render_pdf(cv: dict, out, header_img: bytes | None = None, footer_img: bytes
 
     ink, lime = HexColor(f"#{INK}"), HexColor(f"#{LIME}")
     W, H = A4
-    band = 66            # header/footer band height (pt); images are 1800×200 px at full width
+    band = 66            # default band height (pt): Pro's images are 1800×200 px at full width
     margin = 30
     col_dates = 115      # dates column in Experience / Education
 
     def load(custom: bytes | None, default: Path):
-        # Packaged default bands carry Horizon's branding; set CV_DEFAULT_BANDS=none to use plain bands instead
-        use_default = os.getenv("CV_DEFAULT_BANDS", "").strip().lower() != "none" and default.exists()
+        # The packaged default bands carry Horizon's branding, so they're opt-in: CV_DEFAULT_BANDS=horizon.
+        # Everyone else gets plain dark bands unless they've uploaded their own images.
+        use_default = os.getenv("CV_DEFAULT_BANDS", "").strip().lower() == "horizon" and default.exists()
         for source in (io.BytesIO(custom) if custom else None, str(default) if use_default else None):
             if source is None:
                 continue
@@ -317,6 +318,16 @@ def render_pdf(cv: dict, out, header_img: bytes | None = None, footer_img: bytes
     header = load(header_img, DEFAULT_HEADER)
     footer = load(footer_img, DEFAULT_FOOTER)
 
+    def band_height(img) -> float:
+        """Full page width, image's own proportions (so uploads of any shape aren't stretched)."""
+        if img is None:
+            return band
+        iw, ih = img.getSize()
+        h = max(30.0, min(120.0, W * ih / iw))
+        return band if abs(h - band) < 1 else h   # Pro's 1800×200 bands stay exactly 66pt
+
+    header_h, footer_h = band_height(header), band_height(footer)
+
     body = ParagraphStyle("body", fontName="Helvetica", fontSize=9.5, leading=13.5, textColor=ink)
     bold = ParagraphStyle("bold", parent=body, fontName="Helvetica-Bold")
     head = ParagraphStyle("head", parent=body, fontSize=11, leading=14, spaceBefore=16, spaceAfter=8)
@@ -326,12 +337,12 @@ def render_pdf(cv: dict, out, header_img: bytes | None = None, footer_img: bytes
 
     def bands(canvas, _doc):
         canvas.saveState()
-        for y, img in ((H - band, header), (0, footer)):
+        for y, img, h in ((H - header_h, header, header_h), (0, footer, footer_h)):
             if img is not None:
-                canvas.drawImage(img, 0, y, width=W, height=band, mask="auto")
+                canvas.drawImage(img, 0, y, width=W, height=h, mask="auto")
             else:
                 canvas.setFillColor(ink)
-                canvas.rect(0, y, W, band, stroke=0, fill=1)
+                canvas.rect(0, y, W, h, stroke=0, fill=1)
         canvas.restoreState()
 
     flow = [Spacer(1, 18)]
@@ -403,6 +414,6 @@ def render_pdf(cv: dict, out, header_img: bytes | None = None, footer_img: bytes
 
     # SimpleDocTemplate's frame adds 6pt padding on every side; subtract it so content sits at `margin`
     doc = SimpleDocTemplate(out, pagesize=A4, leftMargin=margin - 6, rightMargin=margin - 6,
-                            topMargin=band + 6, bottomMargin=band + 8,
+                            topMargin=header_h + 6, bottomMargin=footer_h + 8,
                             title=cv.get("name") or "Candidate CV", author=author)
     doc.build(flow, onFirstPage=bands, onLaterPages=bands)
