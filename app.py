@@ -14,7 +14,19 @@ from screening import screen_cv, generate_pitch, extract_text_from_file, extract
 load_dotenv()
 
 app = Flask(__name__)
-CORS(app, resources={r"/api/*": {"origins": "*"}})
+# Browsers may call this API only from our own app, the Chrome extension and local development.
+# Set EXTRA_CORS_ORIGINS (comma separated) to allow another site, e.g. a staging URL.
+import re as _re
+_ALLOWED_ORIGINS = [
+    "https://app.eljefe.tech",
+    "https://eljefe.tech",
+    "https://www.eljefe.tech",
+    "https://eljefe-ai-frontend-681n.vercel.app",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    _re.compile(r"^chrome-extension://[a-p]{32}$"),
+] + [o.strip() for o in os.getenv("EXTRA_CORS_ORIGINS", "").split(",") if o.strip()]
+CORS(app, resources={r"/api/*": {"origins": _ALLOWED_ORIGINS}})
 
 stripe.api_key = os.getenv("STRIPE_SECRET_KEY")
 supabase: Client = create_client(os.getenv("SUPABASE_URL"), os.getenv("SUPABASE_SECRET_KEY"))
@@ -23,6 +35,72 @@ supabase: Client = create_client(os.getenv("SUPABASE_URL"), os.getenv("SUPABASE_
 @app.errorhandler(ValueError)
 def handle_auth_error(e):
     return jsonify({"error": str(e)}), 401
+
+# ── Rate limiting ─────────────────────────────────────────────
+# In-memory, per client, per minute. The API runs a single gunicorn worker (see Procfile), so one
+# process sees every request. If workers are ever added, move this to a shared store such as Redis.
+import time as _time
+import hashlib as _hashlib
+from collections import defaultdict as _defaultdict, deque as _deque
+
+# Routes that call Claude without charging credits: the most important to cap.
+_RATE_FREE_AI = {
+    "/api/projects/<project_id>/suggestions", "/api/projects/suggest-meta",
+    "/api/projects/<project_id>/preview-similar", "/api/cv-inbox/route", "/api/chat",
+    "/api/candidates/<candidate_id>/inmail", "/api/candidates/<candidate_id>/whatsapp",
+    "/api/candidates/<candidate_id>/email", "/api/candidates/<candidate_id>/line",
+    "/api/candidates/<candidate_id>/format-cv", "/api/candidates/<candidate_id>/pitch",
+}
+# Screening routes already cost credits, so they get a roomier cap (bulk uploads send many at once).
+_RATE_CREDIT_AI = {
+    "/api/screen", "/api/screen-page", "/api/cv-inbox/screen",
+    "/api/projects/<project_id>/rescreen/<candidate_id>",
+    "/api/talent-pool/<entry_id>/screen/<project_id>",
+}
+# Open to anyone with a link, so no login to key on.
+_RATE_PUBLIC = {"/api/share/<token>", "/api/share/<token>/comment", "/api/public/market-map/<token>"}
+# Called by Stripe and our scheduler, not by users.
+_RATE_EXEMPT = {"/api/webhooks/stripe", "/api/cron/follow-up-reminders"}
+_RATE_LIMITS = {"free_ai": 30, "credit_ai": 120, "public": 40, "default": 300}   # requests per minute
+_rate_hits = _defaultdict(_deque)
+_rate_lock = threading.Lock()
+
+
+def _rate_client_key() -> str:
+    auth = request.headers.get("Authorization", "")
+    if auth:
+        return "t:" + _hashlib.sha256(auth.encode()).hexdigest()[:16]
+    ip = (request.headers.get("X-Real-Ip") or request.headers.get("X-Forwarded-For", "").split(",")[-1].strip()
+          or request.remote_addr or "unknown")
+    return "ip:" + ip
+
+
+@app.before_request
+def rate_limit():
+    if request.method == "OPTIONS" or not request.path.startswith("/api/"):
+        return None
+    rule = request.url_rule.rule if request.url_rule else ""
+    if rule in _RATE_EXEMPT:
+        return None
+    tier = ("free_ai" if rule in _RATE_FREE_AI else "credit_ai" if rule in _RATE_CREDIT_AI
+            else "public" if rule in _RATE_PUBLIC else "default")
+    key = f"{tier}:{_rate_client_key()}"
+    now = _time.monotonic()
+    with _rate_lock:
+        hits = _rate_hits[key]
+        while hits and now - hits[0] > 60:
+            hits.popleft()
+        if len(hits) >= _RATE_LIMITS[tier]:
+            resp = jsonify({"error": "Too many requests. Please wait a moment and try again."})
+            resp.status_code = 429
+            resp.headers["Retry-After"] = str(max(1, int(60 - (now - hits[0])) + 1))
+            return resp
+        hits.append(now)
+        if len(_rate_hits) > 5000:   # tidy up idle clients
+            for k in [k for k, v in _rate_hits.items() if not v or now - v[-1] > 60]:
+                del _rate_hits[k]
+    return None
+
 
 @app.before_request
 def refresh_supabase():
