@@ -431,11 +431,43 @@ CREDIT_PACKS = {
     "power":   {"credits": 600, "price_cents": 11900, "price_id": "price_1UfIGAH97w3XO1gYgAQVF7ff"},
 }
 
+# Plan ids are internal and stay as they are (existing subscribers hold them). The names people see
+# (Starter, Growth, Scale, Solo) live in the frontend, in lib/plans.ts.
+# "audience" says which kind of account may buy the plan. The in-house price is created in Stripe
+# and set in the STRIPE_PRICE_INHOUSE_SOLO environment variable.
 SUBSCRIPTION_PLANS = {
-    "solo":   {"credits": 500,  "price_cents": 4900,  "price_id": "price_1UfIJgH97w3XO1gYpOgRVWHk"},
-    "team":   {"credits": 1500, "price_cents": 9900,  "price_id": "price_1UfIKCH97w3XO1gYGmQIvavz"},
-    "agency": {"credits": 5000, "price_cents": 24900, "price_id": "price_1UfIKYH97w3XO1gYqotYk5lM"},
+    "solo":   {"credits": 500,  "price_cents": 4900,  "price_id": "price_1UfIJgH97w3XO1gYpOgRVWHk", "audience": "agency"},
+    "team":   {"credits": 1500, "price_cents": 9900,  "price_id": "price_1UfIKCH97w3XO1gYGmQIvavz", "audience": "agency"},
+    "agency": {"credits": 5000, "price_cents": 24900, "price_id": "price_1UfIKYH97w3XO1gYqotYk5lM", "audience": "agency"},
+    "inhouse_solo": {"credits": 300, "price_cents": 9900, "price_id": os.getenv("STRIPE_PRICE_INHOUSE_SOLO"), "audience": "inhouse"},
 }
+
+ACCOUNT_TYPES = ("agency", "inhouse")
+
+
+def _account_type(user_id: str) -> str:
+    """'agency' (the default) or 'inhouse'.
+    Accounts made before this existed have no value and count as agency. A new account's choice is saved
+    at sign-up in the user's sign-in metadata; the first read here copies it onto the profile."""
+    try:
+        row = supabase.table("profiles").select("account_type").eq("id", user_id).single().execute()
+    except Exception:
+        return "agency"   # column not created yet
+    value = (row.data or {}).get("account_type")
+    if value in ACCOUNT_TYPES:
+        return value
+    chosen = None
+    try:
+        token = request.headers.get("Authorization", "").replace("Bearer ", "").strip()
+        chosen = ((supabase.auth.get_user(token).user.user_metadata or {}).get("account_type"))
+    except Exception:
+        pass
+    chosen = chosen if chosen in ACCOUNT_TYPES else "agency"
+    try:
+        supabase.table("profiles").update({"account_type": chosen}).eq("id", user_id).execute()
+    except Exception:
+        pass
+    return chosen
 
 
 def get_user(req) -> str:
@@ -2017,7 +2049,9 @@ def get_credits():
     profile = supabase.table("profiles").select(
         "credits, referral_code, subscription_plan, subscription_status"
     ).eq("id", user_id).single().execute()
-    return jsonify(profile.data)
+    data = dict(profile.data or {})
+    data["account_type"] = _account_type(user_id)
+    return jsonify(data)
 
 
 @app.route("/api/subscription", methods=["GET"])
@@ -2036,6 +2070,10 @@ def create_subscription_checkout():
     plan = SUBSCRIPTION_PLANS.get(plan_id)
     if not plan:
         return jsonify({"error": "Invalid plan"}), 400
+    if plan["audience"] != _account_type(user_id):
+        return jsonify({"error": "That plan isn't available for your kind of account."}), 400
+    if not plan.get("price_id"):
+        return jsonify({"error": "This plan isn't open yet. Please check back soon."}), 503
 
     session = stripe.checkout.Session.create(
         payment_method_types=["card"],
@@ -2446,8 +2484,8 @@ def create_share(project_id):
     if not proj.data:
         return jsonify({"error": "Project not found"}), 404
 
-    # Check / deduct credits
-    if not deduct_credit(user_id, "share"):
+    # Agency recruiters pay credits to share a shortlist; in-house teams share with hiring managers for free
+    if _account_type(user_id) != "inhouse" and not deduct_credit(user_id, "share"):
         return jsonify({"error": "INSUFFICIENT_CREDITS"}), 402
 
     import secrets as _secrets
