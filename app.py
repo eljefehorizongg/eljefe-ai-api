@@ -1146,19 +1146,24 @@ def suggest_project_meta():
                   "HR", "Legal", "Consulting", "Healthcare", "Customer Success",
                   "Transformation", "Executive", "Other"]
 
-    SALARY_BANDS = ["Under $40k", "$40k–$60k", "$60k–$80k", "$80k–$120k", "$120k–$160k", "$160k–$200k", "$200k+", "Executive / negotiable"]
+    SENIORITIES = ["Junior", "Mid-level", "Senior", "Manager", "Senior Manager", "Director", "VP / Head of", "C-level"]
 
     resp = ai_client.messages.create(
         model="claude-haiku-4-5",
-        max_tokens=150,
+        max_tokens=350,
         messages=[{"role": "user", "content": (
-            f"Extract from this job description:\n"
+            f"Extract from this job description. Use null for anything not clearly stated — never guess.\n"
             f"- role_category: one of {CATEGORIES}\n"
-            f"- location: city or 'Remote' or 'Hybrid' (blank if not mentioned)\n"
+            f"- location: city or 'Remote' or 'Hybrid' (null if not mentioned)\n"
             f"- industry: company industry (e.g. Fintech, SaaS, Healthcare, Banking, E-commerce, Consulting, Tech, Media, Other)\n"
-            f"- salary_band: one of {SALARY_BANDS} — infer from any salary/comp info in the JD; leave blank if not mentioned\n\n"
-            f"Return JSON only, e.g. {{\"role_category\":\"Product\",\"location\":\"Sydney\",\"industry\":\"Fintech\",\"salary_band\":\"$120k–$160k\"}}\n\n"
-            f"JD:\n{jd_text[:2000]}"
+            f"- salary_min and salary_max: numbers in full units (45000, not 45k); only if the JD states pay\n"
+            f"- salary_period: one of year, month, day, hour (only if pay is stated)\n"
+            f"- salary_currency: 3-letter code such as USD, HKD, SGD, GBP (only if stated or obvious from the symbol)\n"
+            f"- employment_type: one of Permanent, Contract, Temp\n"
+            f"- work_arrangement: one of On-site, Hybrid, Remote\n"
+            f"- seniority: one of {SENIORITIES}\n\n"
+            f"Return JSON only, e.g. {{\"role_category\":\"Finance\",\"location\":\"Hong Kong\",\"industry\":\"Banking\",\"salary_min\":45000,\"salary_max\":60000,\"salary_period\":\"month\",\"salary_currency\":\"HKD\",\"employment_type\":\"Permanent\",\"work_arrangement\":\"Hybrid\",\"seniority\":\"Manager\"}}\n\n"
+            f"JD:\n{jd_text[:3000]}"
         )}]
     )
     text = resp.content[0].text.strip()
@@ -1168,6 +1173,46 @@ def suggest_project_meta():
             text = text[4:]
     result = _json.loads(text)
     return jsonify(result)
+
+
+# Pay + role-detail columns added 2026-12-21 (see sql/2026-12-21_project_pay_and_details.sql).
+_PAY_DETAIL_TEXT = ("salary_currency", "salary_period", "salary_extras_note", "employment_type", "work_arrangement", "seniority")
+_PAY_DETAIL_KEYS = _PAY_DETAIL_TEXT + ("salary_min", "salary_max", "salary_negotiable", "salary_extras")
+
+
+def _pay_detail_fields(data):
+    """Pick and clean the pay/role-detail fields from a request body."""
+    out = {}
+    for k in _PAY_DETAIL_TEXT:
+        v = data.get(k)
+        if isinstance(v, str) and v.strip():
+            out[k] = v.strip()
+    for k in ("salary_min", "salary_max"):
+        v = data.get(k)
+        if v not in (None, ""):
+            try:
+                out[k] = float(v)
+            except (TypeError, ValueError):
+                pass
+    if "salary_negotiable" in data:
+        out["salary_negotiable"] = bool(data["salary_negotiable"])
+    extras = data.get("salary_extras")
+    if isinstance(extras, list):
+        out["salary_extras"] = [str(x)[:40] for x in extras if x][:8]
+    return out
+
+
+def _write_project(write, row):
+    """Run an insert/update. If the new columns have not been added in Supabase yet, retry without them
+    so creating a project never breaks."""
+    try:
+        return write(row)
+    except Exception as exc:
+        stripped = {k: v for k, v in row.items() if k not in _PAY_DETAIL_KEYS}
+        if len(stripped) == len(row):
+            raise
+        print(f"[projects] pay/detail columns not available yet, saving without them: {exc}")
+        return write(stripped)
 
 
 @app.route("/api/projects", methods=["POST"])
@@ -1185,7 +1230,8 @@ def create_project():
             row[field] = data[field]
     if "disclose_company" in data:
         row["disclose_company"] = bool(data["disclose_company"])
-    res = supabase.table("projects").insert(row).execute()
+    row.update(_pay_detail_fields(data))
+    res = _write_project(lambda r: supabase.table("projects").insert(r).execute(), row)
     jd_text = data.get("jd_text", "")
     if jd_text and len(jd_text) > 100:
         threading.Thread(
@@ -1505,7 +1551,8 @@ def update_project(project_id):
     user_id = get_user(request)
     data = request.json
     allowed = {k: data[k] for k in ("title", "jd_text", "hiring_manager_notes", "role_category", "location", "industry", "salary_band", "company_name", "disclose_company") if k in data}
-    res = supabase.table("projects").update(allowed).eq("id", project_id).eq("user_id", user_id).execute()
+    allowed.update(_pay_detail_fields(data))
+    res = _write_project(lambda r: supabase.table("projects").update(r).eq("id", project_id).eq("user_id", user_id).execute(), allowed)
     return jsonify(res.data[0])
 
 
