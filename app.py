@@ -13,6 +13,65 @@ from screening import screen_cv, generate_pitch, extract_text_from_file, extract
 
 load_dotenv()
 
+# ── Error alerts (Sentry) ─────────────────────────────────────
+# Sends only the error type, a shortened message and the stack trace. No user details, cookies,
+# headers, request bodies, query strings, breadcrumbs or variable values. Does nothing until the
+# SENTRY_DSN environment variable is set.
+import re as _sentry_re
+import sentry_sdk
+
+_SENTRY_TOKEN_PATH = _sentry_re.compile(r"/(share|market-map)/[^/?#\s\"']+")
+
+
+def _sentry_redact(text):
+    return _SENTRY_TOKEN_PATH.sub(r"/\1/[redacted]", text)
+
+
+def _sentry_scrub(event, hint):
+    event.pop("user", None)
+    event.pop("breadcrumbs", None)
+    event.pop("extra", None)
+    req = event.get("request")
+    if req:
+        event["request"] = {
+            k: (_sentry_redact(v.split("?")[0]) if k == "url" else v)
+            for k, v in req.items() if k in ("url", "method")
+        }
+    if event.get("transaction"):
+        event["transaction"] = _sentry_redact(event["transaction"])
+    if event.get("message"):
+        event["message"] = _sentry_redact(str(event["message"]))[:300]
+    logentry = event.get("logentry")
+    if logentry and logentry.get("message"):
+        logentry["message"] = _sentry_redact(str(logentry["message"]))[:300]
+        logentry.pop("params", None)
+    for ex in (event.get("exception") or {}).get("values", []):
+        if ex.get("value"):
+            ex["value"] = _sentry_redact(str(ex["value"]))[:300]
+    return event
+
+
+sentry_sdk.init(
+    dsn=os.getenv("SENTRY_DSN"),
+    traces_sample_rate=0,
+    max_breadcrumbs=0,
+    before_send=_sentry_scrub,
+    data_collection={
+        "user_info": False,
+        "cookies": {"mode": "off"},
+        "http_headers": {"request": {"mode": "off"}},
+        "http_bodies": [],
+        "url_query_params": {"mode": "off"},
+        "graphql": {"document": False, "variables": False},
+        "gen_ai": {"inputs": False, "outputs": False},
+        "mcp": {"inputs": False, "outputs": False},
+        "database_query_data": False,
+        "queues": False,
+        "stack_frame_variables": False,
+        "frame_context_lines": 0,
+    },
+)
+
 app = Flask(__name__)
 # Browsers may call this API only from our own app, the Chrome extension and local development.
 # Set EXTRA_CORS_ORIGINS (comma separated) to allow another site, e.g. a staging URL.
