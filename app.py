@@ -2165,6 +2165,13 @@ def get_subscription():
     return jsonify(profile.data)
 
 
+# TEMPORARY: lets the owner confirm Sentry alerts arrive from the API. Removed once confirmed.
+@app.route("/api/sentry-test", methods=["POST"])
+def sentry_test():
+    get_user(request)  # signed-in users only
+    raise RuntimeError("Sentry test: API error (safe to ignore)")
+
+
 @app.route("/api/subscriptions/portal", methods=["POST"])
 def subscription_portal():
     """Stripe's own page where a subscriber can cancel, change card or see invoices."""
